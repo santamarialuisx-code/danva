@@ -2,7 +2,9 @@ use std::cell::Cell;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use danva_core::{
     AssetId, DEFAULT_PRESET_INDEX, Document, History, Node, NodeContent, NodeId, PALETTE, PRESETS,
@@ -18,12 +20,30 @@ use gpui::{
 
 use crate::assets::AssetStore;
 use crate::canvas::{self, CanvasSnapshot, DraftShape, Viewport};
+use crate::models;
 use crate::theme;
 
 const MIN_SHAPE_PX: f32 = 8.0;
 const SNAP_SCREEN_PX: f32 = 6.0;
 const MIN_ZOOM: f32 = 0.02;
 const MAX_ZOOM: f32 = 8.0;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NoticeTone {
+    Error,
+    Info,
+    Success,
+}
+
+impl NoticeTone {
+    fn color(self) -> u32 {
+        match self {
+            Self::Error => theme::DANGER,
+            Self::Info => theme::ACCENT,
+            Self::Success => theme::OK,
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Tool {
@@ -83,6 +103,21 @@ enum DragState {
     },
 }
 
+struct DownloadState {
+    received: Arc<AtomicU64>,
+    total: u64,
+    done: Arc<AtomicBool>,
+    error: Arc<Mutex<Option<String>>>,
+}
+
+struct BackgroundJob {
+    node_id: NodeId,
+    source_id: AssetId,
+    source_name: String,
+    done: Arc<AtomicBool>,
+    result: Arc<Mutex<Option<Result<image::RgbaImage, String>>>>,
+}
+
 impl DragState {
     fn is_active(&self) -> bool {
         !matches!(self, Self::None)
@@ -113,6 +148,10 @@ pub struct Editor {
     show_print_guides: bool,
     preset_index: usize,
     notice: Option<String>,
+    notice_tone: NoticeTone,
+    settings_open: bool,
+    download: Option<DownloadState>,
+    background_job: Option<BackgroundJob>,
     viewport: Rc<Cell<Viewport>>,
     auto_fit: Rc<Cell<bool>>,
     canvas_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
@@ -144,6 +183,10 @@ impl Editor {
             show_print_guides: PRESETS[DEFAULT_PRESET_INDEX].is_print(),
             preset_index: DEFAULT_PRESET_INDEX,
             notice: None,
+            notice_tone: NoticeTone::Error,
+            settings_open: false,
+            download: None,
+            background_job: None,
             viewport: Rc::new(Cell::new(Viewport::default())),
             auto_fit: Rc::new(Cell::new(true)),
             canvas_bounds: Rc::new(Cell::new(None)),
@@ -153,10 +196,19 @@ impl Editor {
         if let Some(path) = initial_image
             && let Err(error) = editor.import_image_path(&path)
         {
-            editor.notice = Some(error);
+            editor.set_notice(error, NoticeTone::Error);
         }
 
         editor
+    }
+
+    fn set_notice(&mut self, message: impl Into<String>, tone: NoticeTone) {
+        self.notice = Some(message.into());
+        self.notice_tone = tone;
+    }
+
+    fn clear_notice(&mut self) {
+        self.notice = None;
     }
 
     fn import_image(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -172,7 +224,7 @@ impl Editor {
                 cx.notify();
             }
             Err(error) => {
-                self.notice = Some(error);
+                self.set_notice(error, NoticeTone::Error);
                 cx.notify();
             }
         }
@@ -201,7 +253,7 @@ impl Editor {
         }
 
         if imported {
-            self.notice = None;
+            self.clear_notice();
             window.focus(&self.focus_handle, cx);
         } else {
             self.notice =
@@ -241,7 +293,7 @@ impl Editor {
         self.hover_node = Some(id);
         self.hover_handle = None;
         self.tool = Tool::Select;
-        self.notice = None;
+        self.clear_notice();
         Ok(())
     }
 
@@ -302,6 +354,8 @@ impl Editor {
                     ),
             )
             .child(div().flex_1())
+            .child(self.icon_button("settings", "⚙", 30.0, true, cx, Self::open_settings))
+            .child(div().w(px(1.0)).h(px(22.0)).bg(rgb(theme::BORDER)))
             .child(self.icon_button("undo", "↶", 30.0, can_undo, cx, Self::undo))
             .child(self.icon_button("redo", "↷", 30.0, can_redo, cx, Self::redo))
             .child(div().w(px(1.0)).h(px(22.0)).bg(rgb(theme::BORDER)))
@@ -744,6 +798,7 @@ impl Editor {
             }
             NodeContent::Image(image) => {
                 panel = panel.child(self.image_info(&image, rect));
+                panel = panel.child(self.ai_card(&image, cx));
             }
         }
 
@@ -795,6 +850,620 @@ impl Editor {
         );
 
         panel
+    }
+
+    fn ai_card(&self, image: &danva_core::ImageContent, cx: &mut Context<Self>) -> Div {
+        let installed = models::is_installed(&models::U2NET);
+        let busy = self.background_job.is_some();
+        let mut card = div()
+            .p_3()
+            .rounded_lg()
+            .bg(rgb(theme::PANEL_ALT))
+            .border_1()
+            .border_color(rgb(theme::BORDER))
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(
+                div()
+                    .text_xs()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(theme::MUTED))
+                    .child("IA LOCAL"),
+            )
+            .child(
+                div()
+                    .flex()
+                    .justify_between()
+                    .items_center()
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child("Quitar fondo"),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(if busy {
+                                rgb(theme::ACCENT)
+                            } else if installed {
+                                rgb(theme::OK)
+                            } else {
+                                rgb(theme::DIM)
+                            })
+                            .child(if busy {
+                                "Procesando…"
+                            } else if installed {
+                                "U2-Net listo"
+                            } else {
+                                "Modelo no instalado"
+                            }),
+                    ),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(theme::MUTED))
+                    .child(if installed {
+                        "Recorte local con transparencia. El original se conserva."
+                    } else {
+                        "El modelo U2-Net (176 MB) se descarga bajo demanda."
+                    }),
+            );
+
+        if installed && !busy {
+            card = card.child(div().flex().gap_2().child(self.action_button(
+                "remove-background",
+                "Quitar fondo",
+                false,
+                cx,
+                Self::remove_background,
+            )));
+            if image.original.is_some() {
+                card = card.child(div().flex().gap_2().child(self.action_button(
+                    "restore-original",
+                    "Restaurar original",
+                    false,
+                    cx,
+                    Self::restore_image_original,
+                )));
+            }
+        }
+
+        card
+    }
+
+    fn remove_background(&mut self, cx: &mut Context<Self>) {
+        if self.background_job.is_some() {
+            self.set_notice("Ya hay un recorte en curso.", NoticeTone::Error);
+            cx.notify();
+            return;
+        }
+        let Some(id) = self.selection else {
+            return;
+        };
+        let Some(node) = self.doc.node(id) else {
+            return;
+        };
+        let NodeContent::Image(image) = &node.content else {
+            return;
+        };
+        let source_id = image
+            .original
+            .clone()
+            .unwrap_or_else(|| image.asset.clone());
+        let Some(source) = self.assets.get(&source_id).cloned() else {
+            self.set_notice(
+                "No se encontró el asset original de la imagen.",
+                NoticeTone::Error,
+            );
+            cx.notify();
+            return;
+        };
+        if !models::is_installed(&models::U2NET) {
+            self.notice =
+                Some("U2-Net no está instalado. Abre Ajustes → Modelos de IA.".to_string());
+            cx.notify();
+            return;
+        }
+        let Some(model_path) = models::model_path(&models::U2NET) else {
+            self.set_notice("No se encontró la carpeta de modelos.", NoticeTone::Error);
+            cx.notify();
+            return;
+        };
+
+        let output = std::env::temp_dir()
+            .join("opencode")
+            .join(format!("danva-background-{id}.png"));
+        if let Some(parent) = output.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+
+        let done = Arc::new(AtomicBool::new(false));
+        let result = Arc::new(Mutex::new(None));
+        let job_done = done.clone();
+        let job_result = result.clone();
+        let source_path = source.path.clone();
+        let output_path = output.clone();
+        std::thread::spawn(move || {
+            let inference = danva_ai::remove_background(&model_path, &source_path, &output_path)
+                .map_err(|error| format!("U2-Net falló: {error:#}"))
+                .and_then(|()| {
+                    image::open(&output_path)
+                        .map(|cutout| cutout.to_rgba8())
+                        .map_err(|error| format!("No se pudo leer el recorte: {error}"))
+                });
+            let _ = std::fs::remove_file(&output_path);
+            if let Ok(mut slot) = job_result.lock() {
+                *slot = Some(inference);
+            }
+            job_done.store(true, Ordering::SeqCst);
+        });
+
+        self.background_job = Some(BackgroundJob {
+            node_id: id,
+            source_id,
+            source_name: source.name.clone(),
+            done,
+            result,
+        });
+        self.set_notice("Quitando fondo con U2-Net…", NoticeTone::Info);
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(120))
+                    .await;
+                let finished = this
+                    .update(cx, |editor, cx| {
+                        let finished = editor.poll_background_job();
+                        if finished {
+                            cx.notify();
+                        }
+                        finished
+                    })
+                    .unwrap_or(true);
+                if finished {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn poll_background_job(&mut self) -> bool {
+        let Some(job) = &self.background_job else {
+            return true;
+        };
+        if !job.done.load(Ordering::SeqCst) {
+            return false;
+        }
+
+        let result = job.result.lock().ok().and_then(|mut slot| slot.take());
+        let node_id = job.node_id;
+        let source_id = job.source_id.clone();
+        let source_name = job.source_name.clone();
+        self.background_job = None;
+
+        let Some(result) = result else {
+            self.set_notice("La inferencia no devolvió resultado.", NoticeTone::Error);
+            return true;
+        };
+        let rgba = match result {
+            Ok(rgba) => rgba,
+            Err(error) => {
+                self.set_notice(error, NoticeTone::Error);
+                return true;
+            }
+        };
+
+        let still_target = self
+            .doc
+            .node(node_id)
+            .is_some_and(|node| match &node.content {
+                NodeContent::Image(image) => {
+                    image.original.as_ref().unwrap_or(&image.asset) == &source_id
+                }
+                _ => false,
+            });
+        if !still_target {
+            self.set_notice(
+                "La imagen cambió; el recorte se descartó.",
+                NoticeTone::Info,
+            );
+            return true;
+        }
+
+        match self
+            .assets
+            .insert_rgba(format!("{source_name} (sin fondo)"), rgba)
+        {
+            Ok(derived) => {
+                let before = self.doc.clone();
+                let mut changed = false;
+                if let Some(node) = self.doc.node_mut(node_id)
+                    && let NodeContent::Image(image) = &mut node.content
+                {
+                    image.original = Some(source_id);
+                    image.asset = derived.id.clone();
+                    image.mask = None;
+                    changed = true;
+                }
+                if changed {
+                    self.history.record(before);
+                    self.set_notice("Fondo quitado con U2-Net", NoticeTone::Success);
+                }
+            }
+            Err(error) => self.set_notice(error, NoticeTone::Error),
+        }
+        true
+    }
+
+    fn restore_image_original(&mut self, cx: &mut Context<Self>) {
+        let Some(id) = self.selection else {
+            return;
+        };
+        let before = self.doc.clone();
+        let mut changed = false;
+        if let Some(node) = self.doc.node_mut(id)
+            && let NodeContent::Image(image) = &mut node.content
+            && let Some(original) = image.original.take()
+        {
+            image.asset = original;
+            image.mask = None;
+            changed = true;
+        }
+        if changed {
+            self.history.record(before);
+            self.set_notice("Original restaurado", NoticeTone::Success);
+            cx.notify();
+        }
+    }
+
+    fn open_settings(&mut self, cx: &mut Context<Self>) {
+        self.settings_open = true;
+        self.clear_notice();
+        cx.notify();
+    }
+
+    fn close_settings(&mut self, cx: &mut Context<Self>) {
+        self.settings_open = false;
+        cx.notify();
+    }
+
+    fn start_model_download(&mut self, cx: &mut Context<Self>) {
+        if self.download.is_some() || models::is_installed(&models::U2NET) {
+            return;
+        }
+        let received = Arc::new(AtomicU64::new(0));
+        let done = Arc::new(AtomicBool::new(false));
+        let error = Arc::new(Mutex::new(None));
+        let progress = received.clone();
+        let finished = done.clone();
+        let failure = error.clone();
+        std::thread::spawn(move || {
+            let result = models::download_model(&models::U2NET, move |bytes| {
+                progress.store(bytes, Ordering::Relaxed);
+            });
+            if let Err(error) = result
+                && let Ok(mut slot) = failure.lock()
+            {
+                *slot = Some(error);
+            }
+            finished.store(true, Ordering::SeqCst);
+        });
+        self.download = Some(DownloadState {
+            received,
+            total: models::U2NET.size,
+            done,
+            error,
+        });
+        self.clear_notice();
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(250))
+                    .await;
+                let finished = this
+                    .update(cx, |editor, cx| {
+                        let done = editor.poll_model_download();
+                        cx.notify();
+                        done
+                    })
+                    .unwrap_or(true);
+                if finished {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn poll_model_download(&mut self) -> bool {
+        let Some(download) = &self.download else {
+            return true;
+        };
+        if !download.done.load(Ordering::SeqCst) {
+            return false;
+        }
+        let error = download
+            .error
+            .lock()
+            .ok()
+            .and_then(|mut error| error.take());
+        let tone = if error.is_some() {
+            NoticeTone::Error
+        } else {
+            NoticeTone::Success
+        };
+        self.set_notice(
+            error.unwrap_or_else(|| "U2-Net instalado".to_string()),
+            tone,
+        );
+        self.download = None;
+        true
+    }
+
+    fn delete_background_model(&mut self, cx: &mut Context<Self>) {
+        if self.download.is_some() {
+            self.set_notice("Espera a que termine la descarga.", NoticeTone::Error);
+            cx.notify();
+            return;
+        }
+        let Some(path) = models::model_path(&models::U2NET) else {
+            return;
+        };
+        match std::fs::remove_file(&path) {
+            Ok(()) => self.set_notice("Modelo U2-Net eliminado", NoticeTone::Success),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                self.set_notice("El modelo ya no estaba instalado", NoticeTone::Info);
+            }
+            Err(error) => {
+                self.set_notice(
+                    format!("No se pudo eliminar el modelo: {error}"),
+                    NoticeTone::Error,
+                );
+            }
+        }
+        cx.notify();
+    }
+
+    fn settings_view(&self, cx: &mut Context<Self>) -> Stateful<Div> {
+        let installed = models::is_installed(&models::U2NET);
+        let download = self.download.as_ref();
+
+        let mut model_card = div()
+            .p_4()
+            .rounded_lg()
+            .bg(rgb(theme::PANEL_ALT))
+            .border_1()
+            .border_color(rgb(theme::BORDER))
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(
+                div()
+                    .flex()
+                    .justify_between()
+                    .items_center()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child(models::U2NET.name),
+                            )
+                            .child(div().text_xs().text_color(rgb(theme::MUTED)).child(format!(
+                                "{} · {} · {}",
+                                models::U2NET.task,
+                                format_size(models::U2NET.size),
+                                models::U2NET.license
+                            ))),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(if installed {
+                                rgb(theme::OK)
+                            } else if download.is_some() {
+                                rgb(theme::ACCENT)
+                            } else {
+                                rgb(theme::DIM)
+                            })
+                            .child(if installed {
+                                "Instalado"
+                            } else if download.is_some() {
+                                "Descargando"
+                            } else {
+                                "No instalado"
+                            }),
+                    ),
+            )
+            .child(
+                div().text_xs().text_color(rgb(theme::MUTED)).child(
+                    "Segmentación local de un solo objeto. El recorte conserva transparencia.",
+                ),
+            );
+
+        if let Some(download) = download {
+            let received = download.received.load(Ordering::Relaxed);
+            let fraction = (received as f32 / download.total as f32).clamp(0.0, 1.0);
+            model_card = model_card
+                .child(div().text_xs().text_color(rgb(theme::MUTED)).child(format!(
+                    "Descargando… {:.0} MB / {:.0} MB",
+                    received as f64 / 1_048_576.0,
+                    download.total as f64 / 1_048_576.0
+                )))
+                .child(
+                    div()
+                        .w(px(420.0))
+                        .h(px(6.0))
+                        .rounded_full()
+                        .bg(rgb(theme::PANEL_HOVER))
+                        .child(
+                            div()
+                                .w(px(420.0 * fraction))
+                                .h_full()
+                                .rounded_full()
+                                .bg(rgb(theme::ACCENT)),
+                        ),
+                );
+        } else if installed {
+            model_card = model_card.child(div().flex().gap_2().child(self.action_button(
+                "delete-model",
+                "Eliminar modelo",
+                true,
+                cx,
+                Self::delete_background_model,
+            )));
+        } else {
+            model_card = model_card.child(div().flex().gap_2().child(self.action_button(
+                "download-model",
+                "Descargar U2-Net (176 MB)",
+                false,
+                cx,
+                Self::start_model_download,
+            )));
+        }
+        model_card = model_card.child(
+            div()
+                .text_xs()
+                .text_color(rgb(theme::DIM))
+                .child("SHA-256 verificado · Apache-2.0 · descarga opcional"),
+        );
+
+        let mut panel =
+            div()
+                .w(px(720.0))
+                .max_w_full()
+                .flex()
+                .flex_col()
+                .gap_3()
+                .child(
+                    div()
+                        .text_lg()
+                        .font_weight(FontWeight::BOLD)
+                        .child("Modelos de IA"),
+                )
+                .child(div().text_xs().text_color(rgb(theme::MUTED)).child(
+                    "La inferencia es 100% local. La única conexión es la descarga del modelo; \
+                         después Danva funciona sin internet.",
+                ))
+                .child(model_card)
+                .child(
+                    div()
+                        .p_4()
+                        .rounded_lg()
+                        .bg(rgb(theme::PANEL_ALT))
+                        .border_1()
+                        .border_color(rgb(theme::BORDER))
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child("Upscale · Real-ESRGAN"),
+                        )
+                        .child(div().text_xs().text_color(rgb(theme::MUTED)).child(
+                            "Próximamente: subir resolución por mosaicos y objetivo de DPI.",
+                        )),
+                )
+                .child(
+                    div()
+                        .p_4()
+                        .rounded_lg()
+                        .bg(rgb(theme::PANEL_ALT))
+                        .border_1()
+                        .border_color(rgb(theme::BORDER))
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child("Vectorización · VTracer"),
+                        )
+                        .child(div().text_xs().text_color(rgb(theme::MUTED)).child(
+                            "Próximamente: convertir logos e ilustraciones a SVG editable.",
+                        )),
+                );
+
+        if let Some(notice) = &self.notice {
+            panel = panel.child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(self.notice_tone.color()))
+                    .child(notice.clone()),
+            );
+        }
+
+        div()
+            .id("settings-root")
+            .track_focus(&self.focus_handle)
+            .on_key_down(cx.listener(Self::handle_key_down))
+            .size_full()
+            .flex()
+            .flex_col()
+            .bg(rgb(theme::BG))
+            .text_color(rgb(theme::TEXT))
+            .text_sm()
+            .child(
+                div()
+                    .flex_none()
+                    .h(px(theme::TOPBAR_H))
+                    .w_full()
+                    .px_4()
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .bg(rgb(theme::PANEL))
+                    .child(div().text_sm().font_weight(FontWeight::BOLD).child("Danva"))
+                    .child(div().w(px(1.0)).h(px(22.0)).bg(rgb(theme::BORDER)))
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child("Ajustes"),
+                    )
+                    .child(div().flex_1())
+                    .child(
+                        div()
+                            .id("settings-back")
+                            .px_3()
+                            .py_1()
+                            .rounded_md()
+                            .bg(rgb(theme::PANEL_ALT))
+                            .border_1()
+                            .border_color(rgb(theme::BORDER))
+                            .text_xs()
+                            .text_color(rgb(theme::TEXT))
+                            .cursor_pointer()
+                            .hover(|style| style.bg(rgb(theme::PANEL_HOVER)))
+                            .on_click(cx.listener(|this, _, _, cx| this.close_settings(cx)))
+                            .child("← Volver"),
+                    ),
+            )
+            .child(hdivider())
+            .child(
+                div()
+                    .id("settings-scroll")
+                    .flex_1()
+                    .overflow_y_scroll()
+                    .flex()
+                    .justify_center()
+                    .py_6()
+                    .child(panel),
+            )
     }
 
     fn image_info(&self, image: &danva_core::ImageContent, rect: Rect) -> Div {
@@ -1080,7 +1749,7 @@ impl Editor {
             .clone()
             .unwrap_or_else(|| theme::HINT.to_string());
         let hint_color = if self.notice.is_some() {
-            theme::DANGER
+            self.notice_tone.color()
         } else {
             theme::MUTED
         };
@@ -1921,6 +2590,13 @@ impl Editor {
         let key = event.keystroke.key.as_str();
         let modifiers = event.keystroke.modifiers;
 
+        if self.settings_open {
+            if key == "escape" {
+                self.close_settings(cx);
+            }
+            return;
+        }
+
         if modifiers.control {
             match key {
                 "z" if modifiers.shift => self.redo(cx),
@@ -1991,6 +2667,9 @@ impl Editor {
 
 impl Render for Editor {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.settings_open {
+            return self.settings_view(cx);
+        }
         div()
             .id("danva-root")
             .track_focus(&self.focus_handle)
@@ -2021,6 +2700,10 @@ impl Render for Editor {
             .child(hdivider())
             .child(self.status_bar(window))
     }
+}
+
+fn format_size(bytes: u64) -> String {
+    format!("{:.0} MB", bytes as f64 / 1_000_000.0)
 }
 
 fn hdivider() -> Div {

@@ -1,6 +1,7 @@
 mod assets;
 mod canvas;
 mod editor;
+mod models;
 mod theme;
 
 use std::path::PathBuf;

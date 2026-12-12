@@ -2,12 +2,13 @@
 
 use std::collections::HashMap;
 use std::fs;
+use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use danva_core::AssetId;
 use gpui::RenderImage;
-use image::{Frame, RgbaImage};
+use image::{Frame, ImageFormat, RgbaImage};
 
 pub struct ImageAsset {
     pub id: AssetId,
@@ -15,6 +16,8 @@ pub struct ImageAsset {
     pub width: u32,
     pub height: u32,
     pub byte_len: u64,
+    /// Original bytes on disk. AI jobs use this as their input.
+    pub path: PathBuf,
     pub render: Arc<RenderImage>,
 }
 
@@ -45,25 +48,38 @@ impl AssetStore {
         if bytes.is_empty() {
             return Err("La imagen está vacía".to_string());
         }
+        let decoded = image::load_from_memory(&bytes)
+            .map_err(|error| format!("No se pudo decodificar la imagen: {error}"))?;
+        self.insert_decoded(name, decoded.to_rgba8(), bytes)
+    }
 
+    /// Insert an RGBA result produced locally (AI cutout, upscale preview, etc.).
+    pub fn insert_rgba(
+        &mut self,
+        name: String,
+        rgba: RgbaImage,
+    ) -> Result<Arc<ImageAsset>, String> {
+        let mut bytes = Vec::new();
+        image::DynamicImage::ImageRgba8(rgba.clone())
+            .write_to(&mut Cursor::new(&mut bytes), ImageFormat::Png)
+            .map_err(|error| format!("No se pudo codificar la imagen: {error}"))?;
+        self.insert_decoded(name, rgba, bytes)
+    }
+
+    fn insert_decoded(
+        &mut self,
+        name: String,
+        mut rgba: RgbaImage,
+        bytes: Vec<u8>,
+    ) -> Result<Arc<ImageAsset>, String> {
         let hash = blake3::hash(&bytes).to_hex().to_string();
         let id = AssetId::new(hash);
         if let Some(asset) = self.images.get(&id) {
             return Ok(asset.clone());
         }
 
-        let decoded = image::load_from_memory(&bytes)
-            .map_err(|error| format!("No se pudo decodificar la imagen: {error}"))?;
-        let mut rgba: RgbaImage = decoded.to_rgba8();
         let width = rgba.width();
         let height = rgba.height();
-
-        // gpui's RenderImage expects BGRA bytes. `image::Frame` wraps an RGBA
-        // buffer, so swap red and blue before handing it to the renderer.
-        for pixel in rgba.pixels_mut() {
-            let [red, green, blue, alpha] = pixel.0;
-            pixel.0 = [blue, green, red, alpha];
-        }
         if width == 0 || height == 0 {
             return Err("La imagen no tiene dimensiones válidas".to_string());
         }
@@ -71,15 +87,22 @@ impl AssetStore {
             return Err("La imagen es demasiado grande (máximo 80 megapíxeles)".to_string());
         }
 
-        let render = Arc::new(RenderImage::new([Frame::new(rgba)]));
-        self.save_original(&id, &bytes);
+        // gpui's RenderImage expects BGRA bytes. `image::Frame` wraps an RGBA
+        // buffer, so swap red and blue before handing it to the renderer.
+        for pixel in rgba.pixels_mut() {
+            let [red, green, blue, alpha] = pixel.0;
+            pixel.0 = [blue, green, red, alpha];
+        }
 
+        let render = Arc::new(RenderImage::new([Frame::new(rgba)]));
+        let path = self.save_original(&id, &bytes);
         let asset = Arc::new(ImageAsset {
             id: id.clone(),
             name,
             width,
             height,
             byte_len: bytes.len() as u64,
+            path,
             render,
         });
         self.images.insert(id, asset.clone());
@@ -94,15 +117,14 @@ impl AssetStore {
         self.images.get(id).map(|asset| asset.render.clone())
     }
 
-    fn save_original(&self, id: &AssetId, bytes: &[u8]) {
+    fn save_original(&self, id: &AssetId, bytes: &[u8]) -> PathBuf {
         let directory = self.directory.clone().unwrap_or_else(assets_directory);
-        if fs::create_dir_all(&directory).is_err() {
-            return;
-        }
+        let _ = fs::create_dir_all(&directory);
         let path = directory.join(format!("{}.img", id.as_str()));
         if !path.exists() {
-            let _ = fs::write(path, bytes);
+            let _ = fs::write(&path, bytes);
         }
+        path
     }
 
     #[cfg(test)]
@@ -154,6 +176,7 @@ mod tests {
         assert_eq!(first.width, 4);
         assert_eq!(first.height, 4);
         assert_eq!(first.byte_len, byte_len);
+        assert!(first.path.exists());
         assert_eq!(
             fs::read_dir(&directory)
                 .unwrap()
@@ -192,7 +215,26 @@ mod tests {
         assert_eq!(asset.width, 735);
         assert_eq!(asset.height, 1027);
         assert!(asset.byte_len > 0);
+        assert!(asset.path.exists());
         assert!(store.render(&asset.id).is_some());
+
+        let _ = fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn inserted_rgba_keeps_transparency() {
+        let directory = std::env::temp_dir().join("danva-assets-test-rgba");
+        let _ = fs::remove_dir_all(&directory);
+        let mut store = AssetStore::with_directory(directory.clone());
+
+        let cutout = RgbaImage::from_pixel(2, 2, Rgba([10, 20, 30, 0]));
+        let asset = store.insert_rgba("cutout".to_string(), cutout).unwrap();
+
+        assert_eq!(asset.width, 2);
+        assert_eq!(asset.height, 2);
+        let bytes = asset.render.as_bytes(0).unwrap();
+        assert_eq!(&bytes[..4], &[30, 20, 10, 0]);
+        assert!(asset.path.exists());
 
         let _ = fs::remove_dir_all(directory);
     }

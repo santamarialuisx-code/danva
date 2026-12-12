@@ -5,9 +5,12 @@
 - ✅ Imágenes, AssetStore con hash de contenido e `ImageNode` no destructivo.
 - ✅ Campo `mask` preparado en `ImageContent` para el recorte por IA.
 - ✅ Inspector con tamaño nativo, DPI efectivo y advertencias de impresión.
+- ✅ **Ajustes → Modelos de IA** con U2-Net: estado, tamaño, licencia, descarga con progreso, verificación SHA-256 y borrado.
+- ✅ **Quitar fondo** integrado en el inspector de imagen: inferencia local en segundo plano, asset derivado con transparencia, **Restaurar original** y undo.
+- ✅ Sesión de ONNX Runtime y modelo cacheados entre recortes; los assets con extensión `.img` se decodifican por contenido.
 - 🔲 UI de máscaras y pincel de refinamiento.
-- 🔲 Gestor de modelos, cola de trabajos y motores locales.
-- 🔲 Quitar fondo, upscale y vectorización.
+- 🔲 Upscale con Real-ESRGAN y vectorización con VTracer.
+- 🔲 Cola de trabajos con cancelación y trabajos simultáneos.
 
 ## Decisiones cerradas
 
@@ -17,6 +20,9 @@
 - **Prioridades iniciales**: quitar fondo, subir resolución y vectorizar.
 - **App personal**: se pueden usar modelos con licencias no comerciales, pero registrando siempre la licencia de cada modelo.
 - **Windows-first**: RTX 4060, Ryzen 5 5500, 16 GB de RAM, Windows 11.
+- **Quitar fondo**: U2-Net (Apache-2.0) sobre ONNX Runtime en CPU. BiRefNet tiene mejor calidad de bordes, pero usa `DeformConv`, que DirectML no soporta y este equipo no tiene CUDA; queda como opción futura.
+- **Upscale**: Real-ESRGAN (x4plus/anime) por mosaicos y con objetivo de DPI.
+- **Vectorización**: VTracer 1.0 (MIT/Apache), sin modelo ni GPU.
 
 La descarga de modelos es la única operación de red. No habrá telemetría, cuentas ni subida automática de imágenes.
 
@@ -99,11 +105,9 @@ pub struct AiOutput {
 
 ### Runtime local
 
-- **ONNX Runtime** para los modelos de imagen, con ejecución **DirectML** como base en Windows.
-- **CUDA opcional** si el equipo la tiene disponible; se detecta y se usa como preferencia.
-- **CPU como fallback** para equipos sin GPU compatible.
+- **ONNX Runtime** para los modelos de imagen. La primera entrega usa **CPU**; DirectML/CUDA quedan como aceleración opcional.
 - **VTracer** para vectorización, sin GPU.
-- Carga de un modelo a la vez y liberación de sesiones para controlar RAM/VRAM.
+- Un solo entorno de ONNX Runtime por proceso y una sesión cacheada por modelo; `ort` no permite inicializar dos entornos.
 - Upscaling por mosaicos (tiling) para imágenes de imprenta grandes.
 
 ### Gestor de modelos
@@ -121,7 +125,9 @@ Cada modelo muestra:
 - Progreso y opción de cancelar.
 - Estado de aceleración: CUDA, DirectML o CPU.
 
-Primera carga: la app no trae modelos. Si el usuario intenta usar una función sin el modelo instalado, se abre directamente esta pantalla.
+Primera carga: la app no trae modelos. Si el usuario intenta usar una función sin el modelo instalado, el aviso lo remite a esta pantalla.
+
+Implementado para U2-Net: estado instalado, tamaño, licencia, descarga con progreso, hash SHA-256 y eliminación. Pendiente: cancelar una descarga en curso y mostrar la aceleración detectada (CPU/DirectML/CUDA).
 
 ## Funciones de la primera fase
 
@@ -130,12 +136,14 @@ Primera carga: la app no trae modelos. Si el usuario intenta usar una función s
 **Entrada**: imagen.
 **Salida**: máscara alfa + imagen derivada con transparencia.
 
-- Modelo candidato inicial: BiRefNet o ISNet; evaluar calidad de bordes y licencia.
-- Recorte fino para pelo, sombras y bordes semitransparentes.
-- La máscara es editable: pincel para recuperar o quitar zonas.
-- Opción "conservar sombra" en una fase posterior.
-- Vista previa antes/después y botones Aplicar / Descartar.
-- Para franelas y tazas, la salida debe conservar transparencia real, no un fondo blanco.
+- ✅ Modelo implementado: **U2-Net** (Apache-2.0, 176 MB) sobre ONNX Runtime CPU. Preprocesado 320×320, normalización ImageNet y máscara reescalada al tamaño nativo.
+- ✅ Trabajo en segundo plano: la UI sigue respondiendo; el inspector muestra **Procesando…**.
+- ✅ Resultado no destructivo: `ImageContent.original` conserva el asset de entrada y `asset` apunta al derivado con alfa.
+- ✅ **Restaurar original** y undo recuperan la imagen sin recorte.
+- ✅ El AssetStore deduplica el PNG derivado por hash.
+- 🔲 Máscara editable con pincel para recuperar o quitar zonas.
+- 🔲 Opción "conservar sombra" y vista antes/después.
+- Para franelas y tazas, la salida conserva transparencia real, no un fondo blanco.
 
 ### 2. Subir resolución
 
@@ -222,13 +230,15 @@ La IA necesita imágenes, máscaras y assets. Por eso el orden técnico es:
 
 ## Criterios de aceptación de la primera entrega de IA
 
-- Importar una imagen y verla en el lienzo.
-- Descargar un modelo desde Ajustes con progreso y cancelación.
-- Quitar el fondo, ver la máscara, aplicarla, deshacer y recuperar el original.
-- Subir resolución a un objetivo de DPI, con progreso y sin bloquear la UI.
-- Vectorizar un logo y obtener un SVG visible en el documento.
-- Funcionar sin internet una vez descargados los modelos.
-- No enviar ninguna imagen a ningún servidor.
+- ✅ Importar una imagen y verla en el lienzo.
+- ✅ Descargar un modelo desde Ajustes con progreso y verificación de hash.
+- ✅ Quitar el fondo, deshacer y recuperar el original.
+- ✅ Funcionar sin internet una vez descargado el modelo.
+- ✅ No enviar ninguna imagen a ningún servidor.
+- 🔲 Máscara editable y vista antes/después.
+- 🔲 Subir resolución a un objetivo de DPI, con progreso y sin bloquear la UI.
+- 🔲 Vectorizar un logo y obtener un SVG visible en el documento.
+- 🔲 Cancelar descargas y trabajos en curso.
 
 ## Preguntas abiertas
 

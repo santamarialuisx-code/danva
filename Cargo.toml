@@ -8,6 +8,7 @@ edition = "2024"
 license = "MIT"
 
 [workspace.dependencies]
+danva-ai = { path = "crates/danva-ai" }
 danva-core = { path = "crates/danva-core" }
 gpui = "0.3.0"
 gpui_platform = "0.3.0"

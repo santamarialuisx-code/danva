@@ -6,9 +6,9 @@ Editor de diseño nativo para Windows, hecho con Rust y [gpui](https://gpui.rs).
 
 ![Danva en Windows](assets/preview.png)
 
-## Estado actual — Fases 1, 2 e imágenes
+## Estado actual — Fases 1, 2, imágenes e IA de fondo
 
-La app ya permite trabajar con formas e imágenes:
+La app ya permite trabajar con formas, imágenes y recortes con IA local:
 
 - Ventana nativa con barra superior, herramientas, capas e inspector.
 - Lienzo con zoom, paneo y ajuste automático a la ventana.
@@ -26,7 +26,9 @@ La app ya permite trabajar con formas e imágenes:
 - Guías de impresión: sangrado y área segura, con DPI y medidas físicas en la barra de estado.
 - Paleta de color y redondeo de esquinas para rectángulos.
 - AssetStore con hash de contenido; el documento solo guarda IDs. Los originales se copian a `%LOCALAPPDATA%\Danva\assets`.
-- El modelo ya tiene el campo de máscara preparado para quitar fondos con IA.
+- **Quitar fondo** con U2-Net: inferencia 100% local, en segundo plano, sin bloquear la UI.
+- El recorte es **no destructivo**: se crea un asset derivado con transparencia, el original se conserva y **Restaurar original** vuelve atrás; también funciona con `Ctrl+Z`.
+- **Ajustes → Modelos de IA** (engranaje en la barra superior): estado del modelo, tamaño, licencia, descarga con progreso y verificación SHA-256, y opción de eliminar.
 
 Todavía no guarda el documento ni exporta imágenes/PDF. Eso llega en las siguientes fases.
 
@@ -76,6 +78,8 @@ La primera compilación de gpui tarda unos minutos.
 | Eliminar | `Supr` o `Retroceso` |
 | Mover 1 px / 10 px | Flechas / `Shift` + flechas |
 | Cancelar arrastre o selección | `Esc` |
+| Modelos de IA | Engranaje ⚙ en la barra superior |
+| Quitar fondo | Imagen seleccionada → inspector → **Quitar fondo** |
 
 Al dibujar, mantén `Shift` para crear un cuadrado o un círculo.
 
@@ -84,7 +88,8 @@ Al dibujar, mantén `Shift` para crear un cuadrado o un círculo.
 ```
 crates/
   danva-core/   Modelo de documento, geometría, presets, historial y snapping
-  danva/        App gpui: editor, lienzo, paneles, tema visual y AssetStore
+  danva/        App gpui: editor, lienzo, paneles, tema visual, AssetStore y ajustes
+  danva-ai/     Inferencia local ONNX (U2-Net) y decodificación de assets
 ```
 
 El motor está separado de gpui a propósito. La idea es que el mismo documento alimente más adelante la exportación a PNG/PDF y el render de impresión sin duplicar la lógica.
@@ -98,23 +103,28 @@ cargo test --workspace
 cargo clippy --workspace --all-targets
 ```
 
-Ahora mismo pasan **29 tests** (22 del motor y 7 de la app).
+Ahora mismo pasan **31 tests** (22 del motor, 8 de la app y 1 de IA). El test de IA usa el modelo U2-Net y Yoshi locales, así que se salta solo si no están instalados.
 
 ## Notas de impresión
 
 El documento guarda tamaño en píxeles, DPI, sangrado y área segura. Los presets de imprenta usan 300 DPI y 3 mm de sangrado. La exportación con CMYK/ICC y PDF vectorial es una fase posterior; el modelo ya está preparado para ello.
 
-## IA local (planificada)
+## IA local
 
-La IA será **100% local en inferencia**. Los modelos se descargan opcionalmente desde **Ajustes → Modelos de IA** y, una vez instalados, la app funciona sin internet. La prioridad inicial es **quitar fondo, subir resolución y vectorizar logos**, pensando en pósters, franelas y tazas.
+La inferencia es **100% local**. Los modelos se descargan opcionalmente desde **Ajustes → Modelos de IA** y, una vez instalados, la app funciona sin internet. No hay cuentas, telemetría ni subida de imágenes.
 
-La base de imágenes y assets ya está implementada; la máscara existe como campo del documento. El plan técnico completo está en [docs/ai.md](docs/ai.md).
+- **Quitar fondo:** U2-Net (Apache-2.0, 176 MB, CPU). El modelo se guarda en `%LOCALAPPDATA%\Danva\models\u2net.onnx` y se reutiliza entre recortes.
+- **Subir resolución:** Real-ESRGAN (siguiente fase).
+- **Vectorizar:** VTracer (siguiente fase, sin modelo).
+
+El plan técnico y las decisiones de modelos están en [docs/ai.md](docs/ai.md).
 
 ## Siguientes fases
 
-1. IA local: **Ajustes → Modelos de IA**, quitar fondo y subir resolución.
-2. Vectorización de logos a SVG.
-3. Texto: tipografía, wrapping y edición en el lienzo.
-4. Exportación PNG/JPG/PDF y presets de imprenta.
-5. Plantillas, assets y fuentes.
-6. Guardado y apertura de documentos.
+1. Vectorización de logos a SVG con VTracer.
+2. Upscale con Real-ESRGAN por mosaicos y objetivo de DPI.
+3. Máscara editable con pincel y vista antes/después.
+4. Texto: tipografía, wrapping y edición en el lienzo.
+5. Exportación PNG/JPG/PDF y presets de imprenta.
+6. Plantillas, assets y fuentes.
+7. Guardado y apertura de documentos.
