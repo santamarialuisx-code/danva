@@ -21,9 +21,18 @@ pub struct ImageAsset {
     pub render: Arc<RenderImage>,
 }
 
+pub struct VectorAsset {
+    pub id: AssetId,
+    pub width: u32,
+    pub height: u32,
+    pub svg: String,
+    pub path: PathBuf,
+}
+
 #[derive(Default)]
 pub struct AssetStore {
     images: HashMap<AssetId, Arc<ImageAsset>>,
+    vectors: HashMap<AssetId, Arc<VectorAsset>>,
     /// Overridden by tests; production uses `%LOCALAPPDATA%/Danva/assets`.
     directory: Option<PathBuf>,
 }
@@ -109,8 +118,44 @@ impl AssetStore {
         Ok(asset)
     }
 
+    /// Insert an SVG asset produced by vectorization.
+    pub fn insert_svg(
+        &mut self,
+        svg: String,
+        width: u32,
+        height: u32,
+    ) -> Result<Arc<VectorAsset>, String> {
+        if svg.trim().is_empty() {
+            return Err("El SVG está vacío".to_string());
+        }
+        if width == 0 || height == 0 {
+            return Err("El SVG no tiene dimensiones válidas".to_string());
+        }
+
+        let hash = blake3::hash(svg.as_bytes()).to_hex().to_string();
+        let id = AssetId::new(hash);
+        if let Some(asset) = self.vectors.get(&id) {
+            return Ok(asset.clone());
+        }
+
+        let path = self.save_vector(&id, svg.as_bytes());
+        let asset = Arc::new(VectorAsset {
+            id: id.clone(),
+            width,
+            height,
+            svg,
+            path,
+        });
+        self.vectors.insert(id, asset.clone());
+        Ok(asset)
+    }
+
     pub fn get(&self, id: &AssetId) -> Option<&Arc<ImageAsset>> {
         self.images.get(id)
+    }
+
+    pub fn get_vector(&self, id: &AssetId) -> Option<&Arc<VectorAsset>> {
+        self.vectors.get(id)
     }
 
     pub fn render(&self, id: &AssetId) -> Option<Arc<RenderImage>> {
@@ -121,6 +166,20 @@ impl AssetStore {
         let directory = self.directory.clone().unwrap_or_else(assets_directory);
         let _ = fs::create_dir_all(&directory);
         let path = directory.join(format!("{}.img", id.as_str()));
+        if !path.exists() {
+            let _ = fs::write(&path, bytes);
+        }
+        path
+    }
+
+    fn save_vector(&self, id: &AssetId, bytes: &[u8]) -> PathBuf {
+        let directory = self
+            .directory
+            .clone()
+            .map(|directory| directory.join("vectors"))
+            .unwrap_or_else(vectors_directory);
+        let _ = fs::create_dir_all(&directory);
+        let path = directory.join(format!("{}.svg", id.as_str()));
         if !path.exists() {
             let _ = fs::write(&path, bytes);
         }
@@ -142,6 +201,14 @@ fn assets_directory() -> PathBuf {
         .unwrap_or_else(std::env::temp_dir)
         .join("Danva")
         .join("assets")
+}
+
+fn vectors_directory() -> PathBuf {
+    std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir)
+        .join("Danva")
+        .join("vectors")
 }
 
 #[cfg(test)]
@@ -235,6 +302,33 @@ mod tests {
         let bytes = asset.render.as_bytes(0).unwrap();
         assert_eq!(&bytes[..4], &[30, 20, 10, 0]);
         assert!(asset.path.exists());
+
+        let _ = fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn inserted_svg_dedupes_and_writes_a_vector_file() {
+        let directory = std::env::temp_dir().join("danva-assets-test-svg");
+        let _ = fs::remove_dir_all(&directory);
+        let mut store = AssetStore::with_directory(directory.clone());
+        let svg = r#"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16"><path d="M0 0h16v16H0z" fill='#ff0000'/></svg>"#;
+
+        let first = store.insert_svg(svg.to_string(), 16, 16).unwrap();
+        let second = store.insert_svg(svg.to_string(), 16, 16).unwrap();
+
+        assert_eq!(first.id, second.id);
+        assert_eq!(first.width, 16);
+        assert_eq!(first.height, 16);
+        assert!(first.path.exists());
+        assert_eq!(fs::read_to_string(&first.path).unwrap(), svg);
+        assert!(store.get_vector(&first.id).is_some());
+        assert_eq!(
+            fs::read_dir(directory.join("vectors"))
+                .unwrap()
+                .filter_map(Result::ok)
+                .count(),
+            1
+        );
 
         let _ = fs::remove_dir_all(directory);
     }

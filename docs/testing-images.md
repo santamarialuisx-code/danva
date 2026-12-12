@@ -16,7 +16,7 @@ cargo fmt --all -- --check
 
 Resultado esperado:
 
-- **31 tests pasan**: 22 de `danva-core`, 8 de `danva` y 1 de `danva-ai`.
+- **33 tests pasan**: 22 de `danva-core`, 9 de `danva` y 2 de `danva-ai`.
 - Clippy termina sin warnings.
 - `fmt` no reporta cambios.
 
@@ -35,8 +35,8 @@ cargo test -p danva editor::tests::effective_dpi_scales_with_placed_width
 # Verifica que las esquinas conservan la proporción y anclan la esquina opuesta
 cargo test -p danva editor::tests::corner_resize
 
-# Verifica que el campo mask sobrevive a duplicar una imagen
-cargo test -p danva-core duplicating_an_image_preserves_its_mask
+# Verifica que la máscara y el SVG sobreviven a duplicar una imagen
+cargo test -p danva-core duplicating_an_image_preserves_its_mask_and_vector
 
 # Regresión de color: gpui RenderImage debe recibir BGRA, no RGBA
 cargo test -p danva assets::tests::render_image_uses_bgra_byte_order
@@ -46,6 +46,12 @@ cargo test -p danva assets::tests::inserted_rgba_keeps_transparency
 
 # U2-Net acepta assets sin extensión y reutiliza la sesión (requiere modelo y Yoshi locales)
 cargo test -p danva-ai remove_background_accepts_extensionless_assets
+
+# VTracer genera un SVG sin modelo
+cargo test -p danva-ai vectorize_generates_an_svg_without_a_model
+
+# El AssetStore deduplica SVG y escribe el archivo
+cargo test -p danva assets::tests::inserted_svg_dedupes_and_writes_a_vector_file
 ```
 
 ## 2. Abrir Yoshi desde la terminal
@@ -200,15 +206,42 @@ $bmp.Dispose()
 
 Esperado: **`735x1027 corner=0 center=255`**. La esquina es transparente y el centro (el personaje) es opaco.
 
-## 11. Qué queda fuera de esta fase
+## 11. Vectorizar a SVG con VTracer
+
+1. Importa Yoshi y selecciónalo. Si vas a imprimir en franela o taza, pulsa antes **Quitar fondo** para que el SVG no incluya el fondo blanco.
+2. En **IA LOCAL → Vectorizar**, pulsa **Vectorizar SVG**. No necesita modelo ni GPU.
+3. Esperado al terminar:
+   - estado **SVG listo** en verde;
+   - **Archivo** sigue mostrando `735 × 1027 px` y **300 dpi**;
+   - aparece una fila **Vectorial · SVG · NN KB**;
+   - botón **Guardar SVG…**;
+   - barra inferior: **SVG generado en `%LOCALAPPDATA%\Danva\vectors\…svg`**.
+4. Haz zoom al 300–400 %: los bordes deben verse limpios, sin el pixelado de una imagen ampliada.
+5. **Guardar SVG…** abre el diálogo nativo. Guarda `yoshi.svg` y ábrelo en el navegador o en Inkscape.
+6. **Restaurar original** o `Ctrl+Z` vuelven a la imagen raster.
+
+Los SVG se guardan con nombre hash en `%LOCALAPPDATA%\Danva\vectors` y se deduplican por contenido. El SVG conserva la transparencia del recorte; si la imagen original tiene fondo blanco, ese fondo también queda en el SVG.
+
+Prueba de humo del archivo generado:
+
+```powershell
+$svg = Get-ChildItem "$env:LOCALAPPDATA\Danva\vectors" -Filter *.svg |
+  Sort-Object LastWriteTime -Descending | Select-Object -First 1
+Get-Content $svg.FullName -TotalCount 3
+(Get-Item $svg.FullName).Length
+```
+
+Esperado: una cabecera XML, `<svg …>` con `width`/`height` y un tamaño de decenas de KB para una ilustración plana.
+
+## 12. Qué queda fuera de esta fase
 
 - Guardar/abrir documentos.
 - Exportar PNG/PDF.
 - Máscara editable con pincel y vista antes/después.
-- Upscale y vectorización.
+- Upscale.
 - Rotación y multi-selección.
 
-## 12. Troubleshooting
+## 13. Troubleshooting
 
 - **No aparece el diálogo de importar:** comprueba que la app tenga foco y vuelve a pulsar `I`.
 - **El drop no hace nada:** suelta dentro del contenido de la ventana, no sobre la barra de título de Windows; verifica que el archivo sea una imagen decodificable.
@@ -218,3 +251,6 @@ Esperado: **`735x1027 corner=0 center=255`**. La esquina es transparente y el ce
 - **“U2-Net no está instalado”:** abre ⚙ → Modelos de IA y descarga el modelo, o copia `u2net.onnx` a `%LOCALAPPDATA%\Danva\models`.
 - **“El modelo descargado no coincide con el hash esperado”:** la descarga se corrompió o el servidor cambió; borra `%LOCALAPPDATA%\Danva\models\u2net.onnx.part` e inténtalo de nuevo.
 - **El primer recorte tarda más:** la primera inferencia carga el modelo (176 MB) y crea la sesión de ONNX Runtime. Las siguientes reutilizan la sesión y son más rápidas.
+- **El SVG vectorizado incluye el fondo blanco:** vectoriza el recorte, no la imagen original. Pulsa primero **Quitar fondo**.
+- **El SVG se ve algo blando a más de 400 %:** la vista previa se rasteriza a 4× para el lienzo; el archivo SVG guardado sigue siendo vectorial y se puede ampliar sin pérdida.
+- **“No se pudo guardar el SVG”:** elige una carpeta con permisos de escritura (Escritorio o Documentos), no una unidad protegida.

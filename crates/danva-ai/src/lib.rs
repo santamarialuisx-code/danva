@@ -17,6 +17,17 @@ use ort::value::Tensor;
 pub const U2NET_INPUT_SIZE: u32 = 320;
 const IMAGENET_MEAN: [f32; 3] = [0.485, 0.456, 0.406];
 const IMAGENET_STD: [f32; 3] = [0.229, 0.224, 0.225];
+/// Tracing more than this many pixels is slow and produces huge SVGs; the
+/// vector result scales to the document anyway.
+pub const MAX_VECTOR_DIMENSION: u32 = 2048;
+pub const MAX_VECTOR_COLORS: usize = 16;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VectorImage {
+    pub svg: String,
+    pub width: u32,
+    pub height: u32,
+}
 
 /// ONNX Runtime allows a single environment per process, and loading the
 /// 176 MB U2-Net model takes a while, so keep one session alive and reuse it.
@@ -31,15 +42,7 @@ static ENGINE: OnceLock<Mutex<Option<Engine>>> = OnceLock::new();
 
 /// Run U2-Net on an image and save an RGBA PNG with the background removed.
 pub fn remove_background(model_path: &Path, input_path: &Path, output_path: &Path) -> Result<()> {
-    // Assets are content-addressed with a generic `.img` extension, so detect
-    // the real format from the file contents instead of trusting the suffix.
-    let source = image::ImageReader::open(input_path)
-        .with_context(|| format!("No se pudo abrir {}", input_path.display()))?
-        .with_guessed_format()
-        .with_context(|| format!("No se pudo detectar el formato de {}", input_path.display()))?
-        .decode()
-        .with_context(|| format!("No se pudo decodificar {}", input_path.display()))?
-        .to_rgba8();
+    let source = open_rgba(input_path)?;
     let (width, height) = source.dimensions();
     if width == 0 || height == 0 {
         anyhow::bail!("La imagen no tiene dimensiones válidas");
@@ -63,6 +66,60 @@ pub fn remove_background(model_path: &Path, input_path: &Path, output_path: &Pat
         .save(output_path)
         .with_context(|| format!("No se pudo guardar {}", output_path.display()))?;
     Ok(())
+}
+
+/// Trace a raster asset into SVG with VTracer. This is model-free and CPU-only.
+pub fn vectorize(input_path: &Path) -> Result<VectorImage> {
+    let source = open_rgba(input_path)?;
+    let (width, height) = source.dimensions();
+    if width == 0 || height == 0 {
+        anyhow::bail!("La imagen no tiene dimensiones válidas");
+    }
+
+    let longest = width.max(height);
+    let source = if longest > MAX_VECTOR_DIMENSION {
+        let scale = MAX_VECTOR_DIMENSION as f32 / longest as f32;
+        let width = ((width as f32 * scale).round() as u32).max(1);
+        let height = ((height as f32 * scale).round() as u32).max(1);
+        image::imageops::resize(&source, width, height, FilterType::Lanczos3)
+    } else {
+        source
+    };
+    let (width, height) = source.dimensions();
+
+    let image = vtracer::ColorImage {
+        pixels: source.into_raw(),
+        width: width as usize,
+        height: height as usize,
+    };
+    let mut config = vtracer::Config::from_preset(vtracer::Preset::Poster);
+    config.hierarchical = vtracer::Hierarchical::Cutout;
+    config.max_colors = Some(MAX_VECTOR_COLORS);
+    // Merge the antialiased pixels that sit between two flat colors. Without
+    // this, VTracer traces thin halo layers around every outline.
+    config.layer_difference = 32;
+    config.filter_speckle = 16;
+    config.simplify = Some(1.0);
+    config.optimize = 2;
+
+    let svg = config
+        .build()
+        .context("No se pudo preparar VTracer")?
+        .to_svg(&image)
+        .context("VTracer no pudo generar el SVG")?;
+    Ok(VectorImage { svg, width, height })
+}
+
+fn open_rgba(path: &Path) -> Result<RgbaImage> {
+    // Assets are content-addressed with a generic `.img` extension, so detect
+    // the real format from the file contents instead of trusting the suffix.
+    Ok(image::ImageReader::open(path)
+        .with_context(|| format!("No se pudo abrir {}", path.display()))?
+        .with_guessed_format()
+        .with_context(|| format!("No se pudo detectar el formato de {}", path.display()))?
+        .decode()
+        .with_context(|| format!("No se pudo decodificar {}", path.display()))?
+        .to_rgba8())
 }
 
 fn run_mask(model_path: &Path, tensor_data: Vec<f32>) -> Result<GrayImage> {
@@ -184,6 +241,34 @@ mod tests {
             })?;
         let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../test-assets/yoshi.jpg");
         fixture.exists().then_some((model, fixture))
+    }
+
+    #[test]
+    fn vectorize_generates_an_svg_without_a_model() {
+        let directory = std::env::temp_dir().join("danva-ai-test-vector");
+        let _ = std::fs::remove_dir_all(&directory);
+        std::fs::create_dir_all(&directory).unwrap();
+
+        let mut image = RgbaImage::from_pixel(64, 64, image::Rgba([0, 0, 0, 0]));
+        for y in 16..48 {
+            for x in 16..48 {
+                image.put_pixel(x, y, image::Rgba([220, 40, 40, 255]));
+            }
+        }
+        let input = directory.join("shape.img");
+        image
+            .save_with_format(&input, image::ImageFormat::Png)
+            .unwrap();
+
+        let vector = vectorize(&input).unwrap();
+        assert_eq!(vector.width, 64);
+        assert_eq!(vector.height, 64);
+        assert!(vector.svg.contains("<svg"));
+        assert!(vector.svg.contains("<path"));
+        assert!(vector.svg.len() < 1_000_000);
+
+        std::fs::write(directory.join("shape.svg"), &vector.svg).unwrap();
+        let _ = std::fs::remove_dir_all(directory);
     }
 
     #[test]

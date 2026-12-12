@@ -6,9 +6,9 @@ Editor de diseño nativo para Windows, hecho con Rust y [gpui](https://gpui.rs).
 
 ![Danva en Windows](assets/preview.png)
 
-## Estado actual — Fases 1, 2, imágenes e IA de fondo
+## Estado actual — Fases 1, 2, imágenes, fondo y vectores
 
-La app ya permite trabajar con formas, imágenes y recortes con IA local:
+La app ya permite trabajar con formas, imágenes, recortes y vectores con IA local:
 
 - Ventana nativa con barra superior, herramientas, capas e inspector.
 - Lienzo con zoom, paneo y ajuste automático a la ventana.
@@ -28,6 +28,7 @@ La app ya permite trabajar con formas, imágenes y recortes con IA local:
 - AssetStore con hash de contenido; el documento solo guarda IDs. Los originales se copian a `%LOCALAPPDATA%\Danva\assets`.
 - **Quitar fondo** con U2-Net: inferencia 100% local, en segundo plano, sin bloquear la UI.
 - El recorte es **no destructivo**: se crea un asset derivado con transparencia, el original se conserva y **Restaurar original** vuelve atrás; también funciona con `Ctrl+Z`.
+- **Vectorizar** con VTracer: sin modelo ni GPU, en segundo plano. Genera un SVG real, muestra una vista previa hasta 4× y permite **Guardar SVG…**; el original también se conserva.
 - **Ajustes → Modelos de IA** (engranaje en la barra superior): estado del modelo, tamaño, licencia, descarga con progreso y verificación SHA-256, y opción de eliminar.
 
 Todavía no guarda el documento ni exporta imágenes/PDF. Eso llega en las siguientes fases.
@@ -80,6 +81,7 @@ La primera compilación de gpui tarda unos minutos.
 | Cancelar arrastre o selección | `Esc` |
 | Modelos de IA | Engranaje ⚙ en la barra superior |
 | Quitar fondo | Imagen seleccionada → inspector → **Quitar fondo** |
+| Vectorizar | Imagen seleccionada → inspector → **Vectorizar SVG** |
 
 Al dibujar, mantén `Shift` para crear un cuadrado o un círculo.
 
@@ -103,7 +105,7 @@ cargo test --workspace
 cargo clippy --workspace --all-targets
 ```
 
-Ahora mismo pasan **31 tests** (22 del motor, 8 de la app y 1 de IA). El test de IA usa el modelo U2-Net y Yoshi locales, así que se salta solo si no están instalados.
+Ahora mismo pasan **33 tests** (22 del motor, 9 de la app y 2 de IA). El test de fondo usa el modelo U2-Net y Yoshi locales, así que se salta solo si no están instalados; el de vectorización no necesita modelo.
 
 ## Notas de impresión
 
@@ -114,17 +116,16 @@ El documento guarda tamaño en píxeles, DPI, sangrado y área segura. Los prese
 La inferencia es **100% local**. Los modelos se descargan opcionalmente desde **Ajustes → Modelos de IA** y, una vez instalados, la app funciona sin internet. No hay cuentas, telemetría ni subida de imágenes.
 
 - **Quitar fondo:** U2-Net (Apache-2.0, 176 MB, CPU). El modelo se guarda en `%LOCALAPPDATA%\Danva\models\u2net.onnx` y se reutiliza entre recortes.
+- **Vectorizar:** VTracer 1.0 (sin modelo ni GPU). Convierte logos e ilustraciones planas en SVG y conserva la transparencia. Los SVG se guardan en `%LOCALAPPDATA%\Danva\vectors`.
 - **Subir resolución:** Real-ESRGAN (siguiente fase).
-- **Vectorizar:** VTracer (siguiente fase, sin modelo).
 
 El plan técnico y las decisiones de modelos están en [docs/ai.md](docs/ai.md).
 
 ## Siguientes fases
 
-1. Vectorización de logos a SVG con VTracer.
-2. Upscale con Real-ESRGAN por mosaicos y objetivo de DPI.
-3. Máscara editable con pincel y vista antes/después.
-4. Texto: tipografía, wrapping y edición en el lienzo.
-5. Exportación PNG/JPG/PDF y presets de imprenta.
-6. Plantillas, assets y fuentes.
-7. Guardado y apertura de documentos.
+1. Upscale con Real-ESRGAN por mosaicos y objetivo de DPI.
+2. Máscara editable con pincel y vista antes/después.
+3. Texto: tipografía, wrapping y edición en el lienzo.
+4. Exportación PNG/JPG/PDF y presets de imprenta.
+5. Plantillas, assets y fuentes.
+6. Guardado y apertura de documentos.

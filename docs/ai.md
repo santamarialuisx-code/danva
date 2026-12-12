@@ -8,8 +8,12 @@
 - ✅ **Ajustes → Modelos de IA** con U2-Net: estado, tamaño, licencia, descarga con progreso, verificación SHA-256 y borrado.
 - ✅ **Quitar fondo** integrado en el inspector de imagen: inferencia local en segundo plano, asset derivado con transparencia, **Restaurar original** y undo.
 - ✅ Sesión de ONNX Runtime y modelo cacheados entre recortes; los assets con extensión `.img` se decodifican por contenido.
+- ✅ **Vectorización con VTracer 1.0**: trabajo en segundo plano, SVG real guardado en `%LOCALAPPDATA%\Danva\vectors`, vista previa rasterizada a 4× y **Guardar SVG…**.
+- ✅ `ImageContent.vector` conserva el asset SVG; **Restaurar original** limpia el vector y el historial cubre la operación.
+- ✅ Ajustes de trazado pensados para ilustraciones planas: 16 colores, `layer_difference = 32`, filtro de motas y simplificación de curvas.
 - 🔲 UI de máscaras y pincel de refinamiento.
-- 🔲 Upscale con Real-ESRGAN y vectorización con VTracer.
+- 🔲 Upscale con Real-ESRGAN.
+- 🔲 Pintar el SVG nativo en el lienzo a cualquier zoom (hoy se usa una vista rasterizada a 4×).
 - 🔲 Cola de trabajos con cancelación y trabajos simultáneos.
 
 ## Decisiones cerradas
@@ -174,11 +178,14 @@ Si una imagen va a ocupar 20 cm a 300 DPI, necesita unos 2362 px de ancho. No se
 **Entrada**: imagen (idealmente un logo con fondo ya quitado).
 **Salida**: SVG editable y asset vectorial.
 
-- Motor: VTracer (Rust), sin GPU.
-- Opciones: número de colores, umbral, suavizado, simplificación de nodos.
-- Vista previa del SVG.
+- ✅ Motor: **VTracer 1.0** (Rust), sin GPU y sin modelo.
+- ✅ Sin límite de tamaño arbitrario: si supera 2048 px por lado se reduce para trazar; el SVG conserva la proporción.
+- ✅ Configuración para ilustraciones planas: `Preset::Poster`, 16 colores, `Hierarchical::Cutout`, `layer_difference = 32`, filtro de motas y `simplify = 1.0`.
+- ✅ Vista previa a 4× (máximo 4096 px), suficiente para inspeccionar a 300–400 % de zoom.
+- ✅ **Guardar SVG…** con nombre amigable desde el inspector.
+- ✅ Los SVG se deduplican por hash en `%LOCALAPPDATA%\Danva\vectors`.
 - Ideal para franelas, tazas y termos: el vector imprime nítido a cualquier tamaño.
-- Si la imagen tiene fondo, ofrecer quitarlo antes de vectorizar.
+- Si la imagen tiene fondo, conviene quitarlo antes de vectorizar; si no, el SVG incluye ese fondo.
 - No prometer vectorización perfecta de fotos; está pensada para logos e ilustraciones planas.
 
 ## UI propuesta
@@ -235,15 +242,15 @@ La IA necesita imágenes, máscaras y assets. Por eso el orden técnico es:
 - ✅ Quitar el fondo, deshacer y recuperar el original.
 - ✅ Funcionar sin internet una vez descargado el modelo.
 - ✅ No enviar ninguna imagen a ningún servidor.
+- ✅ Vectorizar una imagen, ver la vista previa y guardar el SVG.
 - 🔲 Máscara editable y vista antes/después.
 - 🔲 Subir resolución a un objetivo de DPI, con progreso y sin bloquear la UI.
-- 🔲 Vectorizar un logo y obtener un SVG visible en el documento.
+- 🔲 Renderizar el SVG nativo en el lienzo a cualquier zoom.
 - 🔲 Cancelar descargas y trabajos en curso.
 
 ## Preguntas abiertas
 
 - Modelo definitivo de segmentación (calidad vs licencia).
 - Tamaño máximo de imagen de entrada para upscale.
-- Si la vectorización debe sustituir la imagen o convivir con ella.
-- Diseño exacto del modal de Ajustes.
+- Cómo exponer los SVG al exportador (la app ya guarda el asset y permite guardarlo; falta el render nativo en el lienzo).
 - Si el usuario quiere procesar lotes de imágenes o solo una a la vez.

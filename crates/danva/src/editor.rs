@@ -12,10 +12,10 @@ use danva_core::{
     snap_resize,
 };
 use gpui::{
-    Bounds, Context, CursorStyle, Div, ExternalPaths, FocusHandle, FontWeight, KeyDownEvent,
-    KeyUpEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, Render,
-    RenderImage, ScrollDelta, ScrollEvent, Stateful, Window, canvas, div, point, prelude::*, px,
-    rgb, size,
+    Bounds, Context, CursorStyle, DevicePixels, Div, ExternalPaths, FocusHandle, FontWeight,
+    KeyDownEvent, KeyUpEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels,
+    Point, Render, RenderImage, ScrollDelta, ScrollEvent, Stateful, SvgSize, Window, canvas, div,
+    point, prelude::*, px, rgb, size,
 };
 
 use crate::assets::AssetStore;
@@ -118,6 +118,14 @@ struct BackgroundJob {
     result: Arc<Mutex<Option<Result<image::RgbaImage, String>>>>,
 }
 
+struct VectorJob {
+    node_id: NodeId,
+    source_id: AssetId,
+    source_name: String,
+    done: Arc<AtomicBool>,
+    result: Arc<Mutex<Option<Result<danva_ai::VectorImage, String>>>>,
+}
+
 impl DragState {
     fn is_active(&self) -> bool {
         !matches!(self, Self::None)
@@ -152,6 +160,7 @@ pub struct Editor {
     settings_open: bool,
     download: Option<DownloadState>,
     background_job: Option<BackgroundJob>,
+    vector_job: Option<VectorJob>,
     viewport: Rc<Cell<Viewport>>,
     auto_fit: Rc<Cell<bool>>,
     canvas_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
@@ -187,6 +196,7 @@ impl Editor {
             settings_open: false,
             download: None,
             background_job: None,
+            vector_job: None,
             viewport: Rc::new(Cell::new(Viewport::default())),
             auto_fit: Rc::new(Cell::new(true)),
             canvas_bounds: Rc::new(Cell::new(None)),
@@ -854,7 +864,24 @@ impl Editor {
 
     fn ai_card(&self, image: &danva_core::ImageContent, cx: &mut Context<Self>) -> Div {
         let installed = models::is_installed(&models::U2NET);
-        let busy = self.background_job.is_some();
+        let background_busy = self.background_job.is_some();
+        let vector_busy = self.vector_job.is_some();
+        let ai_busy = background_busy || vector_busy;
+        let vector = image
+            .vector
+            .as_ref()
+            .and_then(|id| self.assets.get_vector(id));
+
+        let background_status = if background_busy {
+            ("Procesando…", theme::ACCENT)
+        } else if vector_busy {
+            ("Espera…", theme::DIM)
+        } else if installed {
+            ("U2-Net listo", theme::OK)
+        } else {
+            ("Modelo no instalado", theme::DIM)
+        };
+
         let mut card = div()
             .p_3()
             .rounded_lg()
@@ -885,20 +912,8 @@ impl Editor {
                     .child(
                         div()
                             .text_xs()
-                            .text_color(if busy {
-                                rgb(theme::ACCENT)
-                            } else if installed {
-                                rgb(theme::OK)
-                            } else {
-                                rgb(theme::DIM)
-                            })
-                            .child(if busy {
-                                "Procesando…"
-                            } else if installed {
-                                "U2-Net listo"
-                            } else {
-                                "Modelo no instalado"
-                            }),
+                            .text_color(rgb(background_status.1))
+                            .child(background_status.0),
                     ),
             )
             .child(
@@ -912,7 +927,7 @@ impl Editor {
                     }),
             );
 
-        if installed && !busy {
+        if installed && !ai_busy {
             card = card.child(div().flex().gap_2().child(self.action_button(
                 "remove-background",
                 "Quitar fondo",
@@ -927,6 +942,81 @@ impl Editor {
                     false,
                     cx,
                     Self::restore_image_original,
+                )));
+            }
+        }
+
+        let vector_status = if vector_busy {
+            ("Vectorizando…", theme::ACCENT)
+        } else if vector.is_some() {
+            ("SVG listo", theme::OK)
+        } else {
+            ("Sin vector", theme::DIM)
+        };
+
+        card = card
+            .child(div().h(px(1.0)).w_full().bg(rgb(theme::BORDER)))
+            .child(
+                div()
+                    .flex()
+                    .justify_between()
+                    .items_center()
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child("Vectorizar"),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(vector_status.1))
+                            .child(vector_status.0),
+                    ),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(theme::MUTED))
+                    .child(if vector.is_some() {
+                        "SVG nítido para franelas, tazas y logos. Guarda el archivo o restaura el original."
+                    } else if image.original.is_some() {
+                        "VTracer local convierte el recorte en curvas. No requiere modelo."
+                    } else {
+                        "VTracer local convierte la imagen en curvas. Si tiene fondo, quítalo antes de imprimir."
+                    }),
+            );
+
+        if vector_busy {
+            card = card.child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(theme::ACCENT))
+                    .child("Trazando curvas en segundo plano…"),
+            );
+        } else if !ai_busy {
+            if let Some(vector) = vector {
+                card = card
+                    .child(div().flex().gap_2().child(self.action_button(
+                        "save-svg",
+                        "Guardar SVG…",
+                        false,
+                        cx,
+                        Self::save_vector_svg,
+                    )))
+                    .child(div().text_xs().text_color(rgb(theme::DIM)).child(format!(
+                        "SVG · {:.0} KB · {} × {}",
+                        vector.svg.len() as f64 / 1024.0,
+                        vector.width,
+                        vector.height
+                    )));
+            } else {
+                card = card.child(div().flex().gap_2().child(self.action_button(
+                    "vectorize",
+                    "Vectorizar SVG",
+                    false,
+                    cx,
+                    Self::vectorize_image,
                 )));
             }
         }
@@ -1089,6 +1179,7 @@ impl Editor {
                     image.original = Some(source_id);
                     image.asset = derived.id.clone();
                     image.mask = None;
+                    image.vector = None;
                     changed = true;
                 }
                 if changed {
@@ -1099,6 +1190,257 @@ impl Editor {
             Err(error) => self.set_notice(error, NoticeTone::Error),
         }
         true
+    }
+
+    fn vectorize_image(&mut self, cx: &mut Context<Self>) {
+        if self.background_job.is_some() || self.vector_job.is_some() {
+            self.set_notice("Ya hay un trabajo de IA en curso.", NoticeTone::Error);
+            cx.notify();
+            return;
+        }
+        let Some(id) = self.selection else {
+            return;
+        };
+        let Some(node) = self.doc.node(id) else {
+            return;
+        };
+        let NodeContent::Image(image) = &node.content else {
+            return;
+        };
+        if image.vector.is_some() {
+            self.set_notice(
+                "Esta imagen ya tiene un SVG. Restaura el original para volver a vectorizar.",
+                NoticeTone::Info,
+            );
+            cx.notify();
+            return;
+        }
+        let source_id = image.asset.clone();
+        let source_name = node.name.clone();
+        let Some(source) = self.assets.get(&source_id).cloned() else {
+            self.set_notice(
+                "No se encontró el asset original de la imagen.",
+                NoticeTone::Error,
+            );
+            cx.notify();
+            return;
+        };
+
+        let done = Arc::new(AtomicBool::new(false));
+        let result = Arc::new(Mutex::new(None));
+        let job_done = done.clone();
+        let job_result = result.clone();
+        let source_path = source.path.clone();
+        std::thread::spawn(move || {
+            let vector = danva_ai::vectorize(&source_path)
+                .map_err(|error| format!("VTracer falló: {error:#}"));
+            if let Ok(mut slot) = job_result.lock() {
+                *slot = Some(vector);
+            }
+            job_done.store(true, Ordering::SeqCst);
+        });
+
+        self.vector_job = Some(VectorJob {
+            node_id: id,
+            source_id,
+            source_name,
+            done,
+            result,
+        });
+        self.set_notice("Vectorizando con VTracer…", NoticeTone::Info);
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(120))
+                    .await;
+                let finished = this
+                    .update(cx, |editor, cx| {
+                        let finished = editor.poll_vector_job(cx);
+                        if finished {
+                            cx.notify();
+                        }
+                        finished
+                    })
+                    .unwrap_or(true);
+                if finished {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn poll_vector_job(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(job) = &self.vector_job else {
+            return true;
+        };
+        if !job.done.load(Ordering::SeqCst) {
+            return false;
+        }
+
+        let result = job.result.lock().ok().and_then(|mut slot| slot.take());
+        let node_id = job.node_id;
+        let source_id = job.source_id.clone();
+        let source_name = job.source_name.clone();
+        self.vector_job = None;
+
+        let Some(result) = result else {
+            self.set_notice("VTracer no devolvió resultado.", NoticeTone::Error);
+            return true;
+        };
+        let vector = match result {
+            Ok(vector) => vector,
+            Err(error) => {
+                self.set_notice(error, NoticeTone::Error);
+                return true;
+            }
+        };
+
+        let still_target = self
+            .doc
+            .node(node_id)
+            .is_some_and(|node| match &node.content {
+                NodeContent::Image(image) => image.asset == source_id,
+                _ => false,
+            });
+        if !still_target {
+            self.set_notice("La imagen cambió; el SVG se descartó.", NoticeTone::Info);
+            return true;
+        }
+
+        let preview = match self.rasterize_svg(cx, &vector.svg, vector.width, vector.height) {
+            Ok(preview) => preview,
+            Err(error) => {
+                self.set_notice(error, NoticeTone::Error);
+                return true;
+            }
+        };
+        let vector_asset = match self
+            .assets
+            .insert_svg(vector.svg, vector.width, vector.height)
+        {
+            Ok(asset) => asset,
+            Err(error) => {
+                self.set_notice(error, NoticeTone::Error);
+                return true;
+            }
+        };
+        let preview_asset = match self
+            .assets
+            .insert_rgba(format!("{source_name} (vector)"), preview)
+        {
+            Ok(asset) => asset,
+            Err(error) => {
+                self.set_notice(error, NoticeTone::Error);
+                return true;
+            }
+        };
+
+        let before = self.doc.clone();
+        let mut changed = false;
+        if let Some(node) = self.doc.node_mut(node_id)
+            && let NodeContent::Image(image) = &mut node.content
+        {
+            let original = image.original.clone().unwrap_or_else(|| source_id.clone());
+            image.original = Some(original);
+            image.asset = preview_asset.id.clone();
+            image.mask = None;
+            image.vector = Some(vector_asset.id.clone());
+            changed = true;
+        }
+        if changed {
+            self.history.record(before);
+            self.set_notice(
+                format!("SVG generado en {}", vector_asset.path.display()),
+                NoticeTone::Success,
+            );
+        }
+        true
+    }
+
+    fn rasterize_svg(
+        &self,
+        cx: &mut Context<Self>,
+        svg: &str,
+        width: u32,
+        height: u32,
+    ) -> Result<image::RgbaImage, String> {
+        let max_dimension = width.max(height) as f32;
+        // Keep the raster preview crisp while zooming: up to 4x native, but
+        // never larger than 4096 px on the longest side.
+        let scale = (4096.0 / max_dimension).clamp(1.0, 4.0);
+        let target_width = ((width as f32 * scale).round() as u32).max(1);
+        let target_height = ((height as f32 * scale).round() as u32).max(1);
+
+        let renderer = cx.svg_renderer();
+        let parsed = renderer
+            .parse_svg(svg.as_bytes())
+            .map_err(|error| format!("El SVG generado no es válido: {error}"))?;
+        let render = renderer
+            .render_parsed(
+                &parsed,
+                SvgSize::ExactSize(size(
+                    DevicePixels(target_width as i32),
+                    DevicePixels(target_height as i32),
+                )),
+            )
+            .map_err(|error| format!("No se pudo rasterizar el SVG: {error}"))?;
+        let bytes = render
+            .as_bytes(0)
+            .ok_or_else(|| "El SVG no produjo una imagen".to_string())?;
+        let expected = target_width as usize * target_height as usize * 4;
+        if bytes.len() != expected {
+            return Err("El SVG se rasterizó con un tamaño inesperado".to_string());
+        }
+        let mut rgba = image::RgbaImage::new(target_width, target_height);
+        for (index, pixel) in rgba.pixels_mut().enumerate() {
+            let source = &bytes[index * 4..index * 4 + 4];
+            // gpui renders SVG to straight BGRA.
+            pixel.0 = [source[2], source[1], source[0], source[3]];
+        }
+        Ok(rgba)
+    }
+
+    fn save_vector_svg(&mut self, cx: &mut Context<Self>) {
+        let Some(id) = self.selection else {
+            return;
+        };
+        let Some(node) = self.doc.node(id) else {
+            return;
+        };
+        let NodeContent::Image(image) = &node.content else {
+            return;
+        };
+        let Some(vector_id) = image.vector.clone() else {
+            return;
+        };
+        let file_name = svg_file_name(&node.name);
+        let Some(vector) = self.assets.get_vector(&vector_id).cloned() else {
+            self.set_notice("No se encontró el SVG de esta imagen.", NoticeTone::Error);
+            cx.notify();
+            return;
+        };
+        let Some(path) = rfd::FileDialog::new()
+            .set_title("Guardar SVG")
+            .add_filter("SVG", &["svg"])
+            .set_file_name(&file_name)
+            .save_file()
+        else {
+            return;
+        };
+        match std::fs::write(&path, &vector.svg) {
+            Ok(()) => self.set_notice(
+                format!("SVG guardado en {}", path.display()),
+                NoticeTone::Success,
+            ),
+            Err(error) => self.set_notice(
+                format!("No se pudo guardar el SVG: {error}"),
+                NoticeTone::Error,
+            ),
+        }
+        cx.notify();
     }
 
     fn restore_image_original(&mut self, cx: &mut Context<Self>) {
@@ -1113,6 +1455,7 @@ impl Editor {
         {
             image.asset = original;
             image.mask = None;
+            image.vector = None;
             changed = true;
         }
         if changed {
@@ -1479,7 +1822,13 @@ impl Editor {
                 .child("No se encontró el asset de esta imagen.");
         };
 
-        let effective_dpi = effective_dpi(asset.width, self.doc.dpi, rect.width);
+        let vector = image
+            .vector
+            .as_ref()
+            .and_then(|id| self.assets.get_vector(id));
+        let native_width = vector.map_or(asset.width, |vector| vector.width);
+        let native_height = vector.map_or(asset.height, |vector| vector.height);
+        let effective_dpi = effective_dpi(native_width, self.doc.dpi, rect.width);
         let dpi_color = if effective_dpi >= 300.0 {
             theme::OK
         } else if effective_dpi >= 200.0 {
@@ -1507,7 +1856,7 @@ impl Editor {
             )
             .child(info_row(
                 "Nativa",
-                format!("{} × {} px", asset.width, asset.height),
+                format!("{native_width} × {native_height} px"),
                 theme::TEXT,
             ))
             .child(info_row(
@@ -1520,6 +1869,14 @@ impl Editor {
                 format!("{} · {file_size:.1} MB", asset.name),
                 theme::MUTED,
             ));
+
+        if let Some(vector) = vector {
+            card = card.child(info_row(
+                "Vectorial",
+                format!("SVG · {:.0} KB", vector.svg.len() as f64 / 1024.0),
+                theme::OK,
+            ));
+        }
 
         if effective_dpi < 200.0 {
             card = card.child(
@@ -1545,10 +1902,9 @@ impl Editor {
                     .child("Esquinas: proporción bloqueada · Shift: libre"),
             )
             .child(
-                div()
-                    .text_xs()
-                    .text_color(rgb(theme::DIM))
-                    .child("Quitar fondo, upscale y vectorización: próxima fase de IA local."),
+                div().text_xs().text_color(rgb(theme::DIM)).child(
+                    "Quitar fondo y vectorización disponibles · Upscale en la próxima fase.",
+                ),
             )
     }
 
@@ -1780,7 +2136,15 @@ impl Editor {
             .child("·")
             .child(div().text_color(rgb(theme::TEXT)).child(selection_label))
             .child(div().w(px(1.0)).h(px(12.0)).bg(rgb(theme::BORDER)))
-            .child(div().text_color(rgb(hint_color)).child(hint))
+            .child(
+                div()
+                    .max_w(px(760.0))
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_ellipsis()
+                    .text_color(rgb(hint_color))
+                    .child(hint),
+            )
     }
 
     fn icon_button(
@@ -2865,6 +3229,25 @@ fn pick_image_path() -> Option<PathBuf> {
             &["png", "jpg", "jpeg", "jfif", "webp", "bmp", "tif", "tiff"],
         )
         .pick_file()
+}
+
+fn svg_file_name(name: &str) -> String {
+    let cleaned: String = name
+        .chars()
+        .map(|character| {
+            if character.is_alphanumeric() || matches!(character, ' ' | '-' | '_' | '.') {
+                character
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let trimmed = cleaned.trim().trim_end_matches('.').trim();
+    if trimmed.is_empty() {
+        "danva.svg".to_string()
+    } else {
+        format!("{trimmed}.svg")
+    }
 }
 
 fn shortcut_row(key: &'static str, label: &'static str) -> Div {
