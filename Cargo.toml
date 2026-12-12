@@ -1,0 +1,19 @@
+[workspace]
+resolver = "2"
+members = ["crates/danva-core", "crates/danva", "crates/danva-ai"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[workspace.dependencies]
+danva-core = { path = "crates/danva-core" }
+gpui = "0.3.0"
+gpui_platform = "0.3.0"
+
+[profile.dev]
+opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 3

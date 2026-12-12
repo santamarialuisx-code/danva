@@ -1,0 +1,239 @@
+# IA local en Danva — plan técnico
+
+## Estado de implementación
+
+- ✅ Imágenes, AssetStore con hash de contenido e `ImageNode` no destructivo.
+- ✅ Campo `mask` preparado en `ImageContent` para el recorte por IA.
+- ✅ Inspector con tamaño nativo, DPI efectivo y advertencias de impresión.
+- 🔲 UI de máscaras y pincel de refinamiento.
+- 🔲 Gestor de modelos, cola de trabajos y motores locales.
+- 🔲 Quitar fondo, upscale y vectorización.
+
+## Decisiones cerradas
+
+- **Inferencia 100% local**: las imágenes nunca salen de la máquina.
+- **Modelos bajo demanda**: no se empaquetan en la app. Se descargan desde **Ajustes → Modelos de IA**.
+- **Sin internet después de descargar**: una vez instalados los modelos, todo funciona offline.
+- **Prioridades iniciales**: quitar fondo, subir resolución y vectorizar.
+- **App personal**: se pueden usar modelos con licencias no comerciales, pero registrando siempre la licencia de cada modelo.
+- **Windows-first**: RTX 4060, Ryzen 5 5500, 16 GB de RAM, Windows 11.
+
+La descarga de modelos es la única operación de red. No habrá telemetría, cuentas ni subida automática de imágenes.
+
+## Fuera de alcance de la primera fase de IA
+
+- Generación de imágenes desde texto.
+- Inpainting/generative fill.
+- Asistente conversacional.
+- Sincronización en la nube.
+
+Esas funciones pueden llegar después, pero no condicionan la arquitectura inicial.
+
+## Arquitectura
+
+```text
+UI gpui
+  └─ Ajustes → Modelos de IA
+  └─ Panel "Mejorar con IA"
+       └─ AiJobQueue
+            └─ trait AiEngine
+                 ├─ LocalOnnxEngine   (DirectML / CUDA / CPU)
+                 └─ VectorizeEngine   (VTracer)
+  └─ AssetStore (original, derivados, máscaras, miniaturas)
+  └─ Documento (nodos de imagen no destructivos)
+```
+
+### Crate nuevo: `danva-ai`
+
+Responsabilidades:
+
+- Definir trabajos (`AiJob`), progreso, cancelación y errores.
+- Ejecutar modelos locales sin bloquear la UI.
+- Gestionar la carga/descarga de modelos.
+- Exponer un trait para que la UI no sepa si el trabajo es ONNX, VTracer o, en el futuro, otro motor.
+
+```rust
+pub trait AiEngine {
+    fn capabilities(&self) -> Capabilities;
+    fn run(&self, job: AiJob, progress: ProgressSink, cancel: CancelToken) -> Result<AiOutput>;
+}
+
+pub enum AiJob {
+    RemoveBackground { asset: AssetId, model: ModelId },
+    Upscale { asset: AssetId, target: UpscaleTarget, model: ModelId },
+    Vectorize { asset: AssetId, options: VectorizeOptions },
+}
+
+pub struct AiOutput {
+    pub image: Option<AssetId>,
+    pub mask: Option<AssetId>,
+    pub vector: Option<AssetId>,
+    pub metadata: AiMetadata,
+}
+```
+
+### AssetStore
+
+- Almacén con direccionamiento por contenido (BLAKE3).
+- Guarda originales, derivados, máscaras y miniaturas.
+- Evita duplicados: la misma imagen procesada dos veces reutiliza el asset.
+- En esta etapa vive en `%LOCALAPPDATA%\Danva\assets`; cuando exista guardado de documentos, pasará a una carpeta del proyecto.
+- El historial guarda **IDs de assets**, nunca los bytes de la imagen.
+- Borrado diferido: un asset se elimina cuando ningún documento lo referencia.
+
+### Documento no destructivo
+
+- `ImageNode` referencia un `AssetId` original.
+- Las operaciones de IA crean un asset derivado y un `Effect` en el nodo.
+- El original nunca se modifica.
+- La UI puede alternar entre original y resultado, y descartar el efecto.
+- El export elige el derivado de mayor calidad y aplica la máscara.
+
+### Cola de trabajos
+
+- Trabajos en segundo plano con progreso y cancelación.
+- Un solo trabajo de GPU a la vez para no agotar la VRAM.
+- Los trabajos de CPU pueden ir en paralelo con límite.
+- La app sigue usable mientras se procesa.
+- La UI recibe eventos de progreso y refresca solo cuando hace falta.
+
+### Runtime local
+
+- **ONNX Runtime** para los modelos de imagen, con ejecución **DirectML** como base en Windows.
+- **CUDA opcional** si el equipo la tiene disponible; se detecta y se usa como preferencia.
+- **CPU como fallback** para equipos sin GPU compatible.
+- **VTracer** para vectorización, sin GPU.
+- Carga de un modelo a la vez y liberación de sesiones para controlar RAM/VRAM.
+- Upscaling por mosaicos (tiling) para imágenes de imprenta grandes.
+
+### Gestor de modelos
+
+Ubicación: `Ajustes → Modelos de IA`, accesible desde un botón de ajustes en la barra superior.
+
+Cada modelo muestra:
+
+- Nombre y función.
+- Tamaño en disco.
+- Estado: no instalado, descargando, instalado, actualizable.
+- Licencia y enlace a su ficha.
+- Requisitos de hardware.
+- Botones Descargar / Eliminar.
+- Progreso y opción de cancelar.
+- Estado de aceleración: CUDA, DirectML o CPU.
+
+Primera carga: la app no trae modelos. Si el usuario intenta usar una función sin el modelo instalado, se abre directamente esta pantalla.
+
+## Funciones de la primera fase
+
+### 1. Quitar fondo
+
+**Entrada**: imagen.
+**Salida**: máscara alfa + imagen derivada con transparencia.
+
+- Modelo candidato inicial: BiRefNet o ISNet; evaluar calidad de bordes y licencia.
+- Recorte fino para pelo, sombras y bordes semitransparentes.
+- La máscara es editable: pincel para recuperar o quitar zonas.
+- Opción "conservar sombra" en una fase posterior.
+- Vista previa antes/después y botones Aplicar / Descartar.
+- Para franelas y tazas, la salida debe conservar transparencia real, no un fondo blanco.
+
+### 2. Subir resolución
+
+**Entrada**: imagen.
+**Salida**: imagen derivada a mayor resolución.
+
+- Modelo inicial: Real-ESRGAN; alternativa SwinIR si aparece una licencia/calidad mejor.
+- Opciones:
+  - 2x o 4x.
+  - **Objetivo de impresión**: calcular píxeles necesarios según el tamaño físico y los DPI.
+  - Tamaño máximo de salida para evitar archivos imposibles.
+- Tiling automático para imágenes de póster.
+- Barra de progreso y cancelación.
+- Comparador antes/después.
+- Aviso: la IA inventa detalle; no sustituye una foto original buena.
+- Para texto/logos, recomendar vectorizar en lugar de escalar.
+
+Cálculo de destino:
+
+```text
+pixeles_necesarios = (tamano_cm / 2.54) * dpi_objetivo
+```
+
+Si una imagen va a ocupar 20 cm a 300 DPI, necesita unos 2362 px de ancho. No se escala más de lo necesario.
+
+### 3. Vectorizar
+
+**Entrada**: imagen (idealmente un logo con fondo ya quitado).
+**Salida**: SVG editable y asset vectorial.
+
+- Motor: VTracer (Rust), sin GPU.
+- Opciones: número de colores, umbral, suavizado, simplificación de nodos.
+- Vista previa del SVG.
+- Ideal para franelas, tazas y termos: el vector imprime nítido a cualquier tamaño.
+- Si la imagen tiene fondo, ofrecer quitarlo antes de vectorizar.
+- No prometer vectorización perfecta de fotos; está pensada para logos e ilustraciones planas.
+
+## UI propuesta
+
+- Botón de ajustes (engranaje) en la barra superior.
+- Modal/pantalla de **Ajustes** con pestaña **Modelos de IA**.
+- En el inspector de una imagen, sección **Mejorar con IA**:
+  - Quitar fondo.
+  - Subir resolución.
+  - Vectorizar.
+- Cada acción muestra estimación de tiempo, modelo requerido y estado.
+- Los resultados se aplican como efecto no destructivo.
+- Barra de progreso global discreta para trabajos en segundo plano.
+
+## Impresión
+
+- La IA trabaja en sRGB; la conversión a CMYK/ICC ocurre después, en exportación.
+- Conservar el perfil de color original cuando exista.
+- Marcar los assets derivados con metadatos de IA para el preflight.
+- Avisar si una imagen sigue por debajo de 200/300 DPI después del upscale.
+- No usar upscale generativo como excusa para textos/logos: vectorizar o rehacer.
+- Guardar la procedencia: modelo, versión, parámetros y fecha.
+
+## Rendimiento esperado en este equipo
+
+- RTX 4060: suficiente para quitar fondos y upscaling 2x/4x por mosaicos.
+- 16 GB de RAM: procesar por tiles y no cargar varios modelos a la vez.
+- Un trabajo de GPU simultáneo.
+- Tiempos orientativos se medirán con las primeras integraciones; no se prometen hasta tener benchmarks reales.
+
+## Licencias
+
+- Registrar la licencia de cada modelo en el manifiesto.
+- Preferir MIT/Apache/BSD cuando sea posible.
+- Para uso personal hay más margen; si algún día la app se vende, revisar todas las licencias antes de publicar.
+- La licencia del modelo debe mostrarse en el gestor antes de descargarlo.
+
+## Dependencias y orden de implementación
+
+La IA necesita imágenes, máscaras y assets. Por eso el orden técnico es:
+
+1. **Imágenes, assets y máscaras** en el documento.
+2. **Infraestructura de IA**: `danva-ai`, cola de trabajos, AssetStore, gestor de modelos y ajustes.
+3. **Quitar fondo**.
+4. **Subir resolución**.
+5. **Vectorizar**.
+6. **Texto y exportación** (pueden ir en paralelo según prioridad).
+7. Generativas/inpainting, solo si más adelante hacen falta.
+
+## Criterios de aceptación de la primera entrega de IA
+
+- Importar una imagen y verla en el lienzo.
+- Descargar un modelo desde Ajustes con progreso y cancelación.
+- Quitar el fondo, ver la máscara, aplicarla, deshacer y recuperar el original.
+- Subir resolución a un objetivo de DPI, con progreso y sin bloquear la UI.
+- Vectorizar un logo y obtener un SVG visible en el documento.
+- Funcionar sin internet una vez descargados los modelos.
+- No enviar ninguna imagen a ningún servidor.
+
+## Preguntas abiertas
+
+- Modelo definitivo de segmentación (calidad vs licencia).
+- Tamaño máximo de imagen de entrada para upscale.
+- Si la vectorización debe sustituir la imagen o convivir con ella.
+- Diseño exacto del modal de Ajustes.
+- Si el usuario quiere procesar lotes de imágenes o solo una a la vez.
