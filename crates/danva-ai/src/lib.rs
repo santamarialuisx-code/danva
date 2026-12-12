@@ -59,6 +59,15 @@ struct ModelLoadOptions {
 /// Run U2-Net on an image and save an RGBA PNG with the background removed.
 pub fn remove_background(model_path: &Path, input_path: &Path, output_path: &Path) -> Result<()> {
     let source = open_rgba(input_path)?;
+    let cutout = remove_background_rgba(model_path, source)?;
+    cutout
+        .save(output_path)
+        .with_context(|| format!("No se pudo guardar {}", output_path.display()))?;
+    Ok(())
+}
+
+/// Run U2-Net on an in-memory image and return a cutout with real alpha.
+pub fn remove_background_rgba(model_path: &Path, source: RgbaImage) -> Result<RgbaImage> {
     let (width, height) = source.dimensions();
     if width == 0 || height == 0 {
         anyhow::bail!("La imagen no tiene dimensiones válidas");
@@ -77,30 +86,36 @@ pub fn remove_background(model_path: &Path, input_path: &Path, output_path: &Pat
     for (x, y, pixel) in cutout.enumerate_pixels_mut() {
         pixel[3] = mask.get_pixel(x, y)[0];
     }
-
-    cutout
-        .save(output_path)
-        .with_context(|| format!("No se pudo guardar {}", output_path.display()))?;
-    Ok(())
+    Ok(cutout)
 }
 
 /// Trace a raster asset into SVG with VTracer. This is model-free and CPU-only.
 pub fn vectorize(input_path: &Path) -> Result<VectorImage> {
-    let source = open_rgba(input_path)?;
+    vectorize_rgba(open_rgba(input_path)?)
+}
+
+/// Trace an in-memory image into SVG.
+pub fn vectorize_rgba(mut source: RgbaImage) -> Result<VectorImage> {
     let (width, height) = source.dimensions();
     if width == 0 || height == 0 {
         anyhow::bail!("La imagen no tiene dimensiones válidas");
     }
 
     let longest = width.max(height);
-    let source = if longest > MAX_VECTOR_DIMENSION {
+    if longest > MAX_VECTOR_DIMENSION {
         let scale = MAX_VECTOR_DIMENSION as f32 / longest as f32;
         let width = ((width as f32 * scale).round() as u32).max(1);
         let height = ((height as f32 * scale).round() as u32).max(1);
-        image::imageops::resize(&source, width, height, FilterType::Lanczos3)
-    } else {
-        source
-    };
+        source = image::imageops::resize(&source, width, height, FilterType::Lanczos3);
+    }
+
+    // VTracer only treats alpha == 0 as background. U2-Net leaves a soft
+    // matte around cutouts; if it is snapped naively, its bright blended edge
+    // becomes an opaque white fringe. Do this *after* any resize, otherwise
+    // Lanczos reintroduces a soft alpha edge.
+    if source.pixels().any(|pixel| pixel[3] < 255) {
+        clean_alpha_for_vectorization(&mut source)?;
+    }
     let (width, height) = source.dimensions();
 
     let image = vtracer::ColorImage {
@@ -266,6 +281,46 @@ pub fn upscale(
     }
     progress(1.0);
     Ok(output)
+}
+
+fn clean_alpha_for_vectorization(image: &mut RgbaImage) -> Result<()> {
+    let (width, height) = image.dimensions();
+    let width_usize = width as usize;
+    let mut mask: Vec<bool> = image.pixels().map(|pixel| pixel[3] >= 128).collect();
+    if !mask.iter().any(|&opaque| opaque) {
+        anyhow::bail!("La imagen no tiene contenido visible para vectorizar");
+    }
+
+    // Shrink the silhouette just enough to discard the anti-aliased matte.
+    let radius = (width.max(height) / 1024).clamp(1, 4);
+    for _ in 0..radius {
+        let previous = mask.clone();
+        for y in 0..height as usize {
+            for x in 0..width_usize {
+                let index = y * width_usize + x;
+                if !previous[index] {
+                    continue;
+                }
+                let keep = (0..3).all(|dy| {
+                    (0..3).all(|dx| {
+                        let nx = x as i32 + dx - 1;
+                        let ny = y as i32 + dy - 1;
+                        nx >= 0
+                            && ny >= 0
+                            && nx < width as i32
+                            && ny < height as i32
+                            && previous[ny as usize * width_usize + nx as usize]
+                    })
+                });
+                mask[index] = keep;
+            }
+        }
+    }
+
+    for (pixel, opaque) in image.pixels_mut().zip(mask) {
+        pixel[3] = if opaque { 255 } else { 0 };
+    }
+    Ok(())
 }
 
 fn open_rgba(path: &Path) -> Result<RgbaImage> {
@@ -455,6 +510,30 @@ mod tests {
             })?;
         let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../test-assets/yoshi.jpg");
         fixture.exists().then_some((model, fixture))
+    }
+
+    #[test]
+    fn vectorize_discards_the_soft_matte_halo() {
+        let mut image = RgbaImage::from_pixel(64, 64, image::Rgba([255, 255, 255, 0]));
+        for y in 20..44 {
+            for x in 20..44 {
+                image.put_pixel(x, y, image::Rgba([220, 20, 20, 255]));
+            }
+        }
+        // Simulate the soft white fringe left by background removal.
+        for y in 19..45 {
+            for x in 19..45 {
+                if x == 19 || x == 44 || y == 19 || y == 44 {
+                    image.put_pixel(x, y, image::Rgba([255, 255, 255, 220]));
+                }
+            }
+        }
+
+        let vector = vectorize_rgba(image).unwrap();
+        let upper = vector.svg.to_ascii_uppercase();
+        assert!(!upper.contains("#FFFFFF"));
+        assert!(!upper.contains("#FEFEFE"));
+        assert!(vector.svg.match_indices("<path").count() < 10);
     }
 
     #[test]

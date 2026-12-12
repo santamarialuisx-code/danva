@@ -8,6 +8,7 @@
 - ✅ **Ajustes → Modelos de IA** con U2-Net y Real-ESRGAN: estado, tamaño, licencia, descarga con progreso, verificación SHA-256 y borrado.
 - ✅ **Quitar fondo** integrado en el inspector de imagen: inferencia local en segundo plano, asset derivado con transparencia, **Restaurar original** y undo.
 - ✅ **Upscale con Real-ESRGAN x4plus**: 2×/4×, mosaicos de 192 px, DirectML con fallback a CPU, progreso y resultado no destructivo.
+- ✅ **Flujo completo**: un botón encadena **upscale ×2 → quitar fondo → vectorizar** en un solo trabajo y un solo undo.
 - ✅ Sesiones de ONNX Runtime cacheadas por modelo; los assets con extensión `.img` se decodifican por contenido.
 - ✅ **Vectorización con VTracer 1.0**: trabajo en segundo plano, SVG real guardado en `%LOCALAPPDATA%\Danva\vectors`, vista previa rasterizada a 4× y **Guardar SVG…**.
 - ✅ `ImageContent.vector` conserva el asset SVG; **Restaurar original** limpia el vector y el historial cubre la operación.
@@ -184,6 +185,7 @@ Si una imagen va a ocupar 20 cm a 300 DPI, necesita unos 2362 px de ancho. No se
 - ✅ Sin límite de tamaño arbitrario: si supera 2048 px por lado se reduce para trazar; el SVG conserva la proporción.
 - ✅ Configuración para ilustraciones planas: `Preset::Poster`, 16 colores, `Hierarchical::Cutout`, `layer_difference = 32`, filtro de motas y `simplify = 1.0`.
 - ✅ Vista previa a 4× (máximo 4096 px), suficiente para inspeccionar a 300–400 % de zoom.
+- ✅ Limpieza del matte antes de trazar: se binariza el alfa y se erosiona 1–4 px según el tamaño; así el borde suave del recorte no se convierte en un halo blanco opaco.
 - ✅ **Guardar SVG…** con nombre amigable desde el inspector.
 - ✅ Los SVG se deduplican por hash en `%LOCALAPPDATA%\Danva\vectors`.
 - Ideal para franelas, tazas y termos: el vector imprime nítido a cualquier tamaño.
@@ -194,13 +196,14 @@ Si una imagen va a ocupar 20 cm a 300 DPI, necesita unos 2362 px de ancho. No se
 
 - Botón de ajustes (engranaje) en la barra superior.
 - Modal/pantalla de **Ajustes** con pestaña **Modelos de IA**.
-- En el inspector de una imagen, sección **Mejorar con IA**:
+- En el inspector de una imagen, sección **IA LOCAL**:
+  - Flujo completo (upscale → fondo → SVG).
   - Quitar fondo.
-  - Subir resolución.
-  - Vectorizar.
-- Cada acción muestra estimación de tiempo, modelo requerido y estado.
+  - Subir resolución (2×/4×).
+  - Vectorizar y guardar SVG.
+- Cada acción muestra estado, modelo requerido y progreso.
 - Los resultados se aplican como efecto no destructivo.
-- Barra de progreso global discreta para trabajos en segundo plano.
+- El flujo completo registra un solo snapshot de historial.
 
 ## Impresión
 
@@ -246,6 +249,7 @@ La IA necesita imágenes, máscaras y assets. Por eso el orden técnico es:
 - ✅ No enviar ninguna imagen a ningún servidor.
 - ✅ Vectorizar una imagen, ver la vista previa y guardar el SVG.
 - ✅ Subir resolución 2×/4× con progreso, sin bloquear la UI y con sugerencia de 300 dpi.
+- ✅ Flujo completo upscale → fondo → SVG con un solo botón.
 - ✅ Usar DirectML con fallback a CPU.
 - 🔲 Máscara editable y vista antes/después.
 - 🔲 Renderizar el SVG nativo en el lienzo a cualquier zoom.

@@ -2,7 +2,7 @@ use std::cell::Cell;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -137,6 +137,22 @@ struct UpscaleJob {
     result: Arc<Mutex<Option<Result<image::RgbaImage, String>>>>,
 }
 
+struct PipelineOutput {
+    cutout: image::RgbaImage,
+    vector: danva_ai::VectorImage,
+}
+
+struct PipelineJob {
+    node_id: NodeId,
+    source_id: AssetId,
+    source_name: String,
+    scale: f32,
+    stage: Arc<AtomicU8>,
+    progress: Arc<AtomicU32>,
+    done: Arc<AtomicBool>,
+    result: Arc<Mutex<Option<Result<PipelineOutput, String>>>>,
+}
+
 impl DragState {
     fn is_active(&self) -> bool {
         !matches!(self, Self::None)
@@ -173,6 +189,7 @@ pub struct Editor {
     background_job: Option<BackgroundJob>,
     vector_job: Option<VectorJob>,
     upscale_job: Option<UpscaleJob>,
+    pipeline_job: Option<PipelineJob>,
     viewport: Rc<Cell<Viewport>>,
     auto_fit: Rc<Cell<bool>>,
     canvas_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
@@ -210,6 +227,7 @@ impl Editor {
             background_job: None,
             vector_job: None,
             upscale_job: None,
+            pipeline_job: None,
             viewport: Rc::new(Cell::new(Viewport::default())),
             auto_fit: Rc::new(Cell::new(true)),
             canvas_bounds: Rc::new(Cell::new(None)),
@@ -881,7 +899,8 @@ impl Editor {
         let background_busy = self.background_job.is_some();
         let vector_busy = self.vector_job.is_some();
         let upscale_busy = self.upscale_job.is_some();
-        let ai_busy = background_busy || vector_busy || upscale_busy;
+        let pipeline_busy = self.pipeline_job.is_some();
+        let ai_busy = background_busy || vector_busy || upscale_busy || pipeline_busy;
         let vector = image
             .vector
             .as_ref()
@@ -893,6 +912,14 @@ impl Editor {
         let suggested_scale = asset
             .map(|asset| ((rect.width * 300.0 / self.doc.dpi) / asset.width as f32).clamp(1.0, 4.0))
             .unwrap_or(2.0);
+        let pipeline_scale = if suggested_scale > 2.0 { 4.0 } else { 2.0 };
+        let pipeline_possible = installed
+            && upscaler_installed
+            && vector.is_none()
+            && asset.is_some_and(|asset| {
+                u64::from(asset.width) * u64::from(asset.height) * 16
+                    <= danva_ai::MAX_UPSCALE_PIXELS
+            });
 
         let background_status = if background_busy {
             ("Procesando…", theme::ACCENT)
@@ -903,6 +930,133 @@ impl Editor {
         } else {
             ("Modelo no instalado", theme::DIM)
         };
+
+        let mut pipeline_panel = div()
+            .p_3()
+            .rounded_md()
+            .bg(rgb(theme::ACCENT_SOFT))
+            .border_1()
+            .border_color(rgb(theme::ACCENT))
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(
+                div()
+                    .flex()
+                    .justify_between()
+                    .items_center()
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(theme::ACCENT))
+                            .child("FLUJO COMPLETO"),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(if pipeline_possible {
+                                rgb(theme::OK)
+                            } else {
+                                rgb(theme::DIM)
+                            })
+                            .child(if pipeline_busy {
+                                "En curso"
+                            } else if vector.is_some() {
+                                "SVG listo"
+                            } else if pipeline_possible {
+                                "Listo"
+                            } else {
+                                "Pendiente"
+                            }),
+                    ),
+            )
+            .child(div().text_xs().text_color(rgb(theme::MUTED)).child(format!(
+                "Upscale ×{pipeline_scale:.0} → quitar fondo → vectorizar SVG, en un solo paso."
+            )));
+
+        if let Some(job) = &self.pipeline_job {
+            let stage = job.stage.load(Ordering::Relaxed);
+            let progress = job.progress.load(Ordering::Relaxed) as f32 / 10.0;
+            pipeline_panel = pipeline_panel.child(
+                div()
+                    .text_xs()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(theme::ACCENT))
+                    .child(if stage == 0 {
+                        format!("Paso 1/3 · Upscale {progress:.0}%")
+                    } else {
+                        format!("Paso {}/3 · {}…", stage + 1, pipeline_stage_label(stage))
+                    }),
+            );
+            if stage == 0 {
+                pipeline_panel = pipeline_panel.child(
+                    div()
+                        .w_full()
+                        .h(px(6.0))
+                        .rounded_full()
+                        .bg(rgb(theme::PANEL_HOVER))
+                        .child(
+                            div()
+                                .w(px(240.0 * (progress / 100.0).clamp(0.0, 1.0)))
+                                .h_full()
+                                .rounded_full()
+                                .bg(rgb(theme::ACCENT)),
+                        ),
+                );
+            }
+        } else if vector.is_some() {
+            pipeline_panel = pipeline_panel.child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(theme::DIM))
+                    .child("Esta capa ya está vectorizada."),
+            );
+        } else if !installed || !upscaler_installed {
+            let missing = match (installed, upscaler_installed) {
+                (false, false) => "U2-Net y Real-ESRGAN",
+                (false, true) => "U2-Net",
+                (true, false) => "Real-ESRGAN",
+                (true, true) => "",
+            };
+            pipeline_panel = pipeline_panel.child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(theme::MUTED))
+                    .child(format!("Instala {missing} en Ajustes → Modelos de IA.")),
+            );
+        } else if !pipeline_possible {
+            pipeline_panel =
+                pipeline_panel.child(div().text_xs().text_color(rgb(theme::WARN)).child(
+                    "La imagen es demasiado grande para este flujo (límite ~2 MP de origen).",
+                ));
+        } else if ai_busy {
+            pipeline_panel = pipeline_panel.child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(theme::DIM))
+                    .child("Espera a que termine el trabajo actual."),
+            );
+        } else {
+            pipeline_panel = pipeline_panel.child(
+                div()
+                    .id("run-pipeline")
+                    .w_full()
+                    .h(px(36.0))
+                    .flex()
+                    .justify_center()
+                    .items_center()
+                    .rounded_md()
+                    .bg(rgb(theme::ACCENT))
+                    .text_sm()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(theme::WHITE))
+                    .cursor_pointer()
+                    .hover(|style| style.bg(rgb(theme::ACCENT_HOVER)))
+                    .on_click(cx.listener(|this, _, _, cx| this.run_pipeline(cx)))
+                    .child(format!("Procesar todo · ×{pipeline_scale:.0}")),
+            );
+        }
 
         let mut card = div()
             .p_3()
@@ -920,6 +1074,7 @@ impl Editor {
                     .text_color(rgb(theme::MUTED))
                     .child("IA LOCAL"),
             )
+            .child(pipeline_panel)
             .child(
                 div()
                     .flex()
@@ -1179,7 +1334,10 @@ impl Editor {
     }
 
     fn remove_background(&mut self, cx: &mut Context<Self>) {
-        if self.background_job.is_some() || self.vector_job.is_some() || self.upscale_job.is_some()
+        if self.background_job.is_some()
+            || self.vector_job.is_some()
+            || self.upscale_job.is_some()
+            || self.pipeline_job.is_some()
         {
             self.set_notice("Ya hay un trabajo de IA en curso.", NoticeTone::Error);
             cx.notify();
@@ -1194,15 +1352,9 @@ impl Editor {
         let NodeContent::Image(image) = &node.content else {
             return;
         };
-        let source_id = image
-            .original
-            .clone()
-            .unwrap_or_else(|| image.asset.clone());
+        let source_id = image.asset.clone();
         let Some(source) = self.assets.get(&source_id).cloned() else {
-            self.set_notice(
-                "No se encontró el asset original de la imagen.",
-                NoticeTone::Error,
-            );
+            self.set_notice("No se encontró el asset de la imagen.", NoticeTone::Error);
             cx.notify();
             return;
         };
@@ -1308,9 +1460,7 @@ impl Editor {
             .doc
             .node(node_id)
             .is_some_and(|node| match &node.content {
-                NodeContent::Image(image) => {
-                    image.original.as_ref().unwrap_or(&image.asset) == &source_id
-                }
+                NodeContent::Image(image) => image.asset == source_id,
                 _ => false,
             });
         if !still_target {
@@ -1331,7 +1481,8 @@ impl Editor {
                 if let Some(node) = self.doc.node_mut(node_id)
                     && let NodeContent::Image(image) = &mut node.content
                 {
-                    image.original = Some(source_id);
+                    let original = image.original.clone().unwrap_or_else(|| source_id.clone());
+                    image.original = Some(original);
                     image.asset = derived.id.clone();
                     image.mask = None;
                     image.vector = None;
@@ -1348,7 +1499,10 @@ impl Editor {
     }
 
     fn vectorize_image(&mut self, cx: &mut Context<Self>) {
-        if self.background_job.is_some() || self.vector_job.is_some() || self.upscale_job.is_some()
+        if self.background_job.is_some()
+            || self.vector_job.is_some()
+            || self.upscale_job.is_some()
+            || self.pipeline_job.is_some()
         {
             self.set_notice("Ya hay un trabajo de IA en curso.", NoticeTone::Error);
             cx.notify();
@@ -1525,7 +1679,10 @@ impl Editor {
     }
 
     fn upscale_with_scale(&mut self, scale: f32, cx: &mut Context<Self>) {
-        if self.background_job.is_some() || self.vector_job.is_some() || self.upscale_job.is_some()
+        if self.background_job.is_some()
+            || self.vector_job.is_some()
+            || self.upscale_job.is_some()
+            || self.pipeline_job.is_some()
         {
             self.set_notice("Ya hay un trabajo de IA en curso.", NoticeTone::Error);
             cx.notify();
@@ -1707,6 +1864,243 @@ impl Editor {
                 }
             }
             Err(error) => self.set_notice(error, NoticeTone::Error),
+        }
+        true
+    }
+
+    fn run_pipeline(&mut self, cx: &mut Context<Self>) {
+        if self.background_job.is_some()
+            || self.vector_job.is_some()
+            || self.upscale_job.is_some()
+            || self.pipeline_job.is_some()
+        {
+            self.set_notice("Ya hay un trabajo de IA en curso.", NoticeTone::Error);
+            cx.notify();
+            return;
+        }
+        let Some(id) = self.selection else {
+            return;
+        };
+        let Some(node) = self.doc.node(id) else {
+            return;
+        };
+        let NodeContent::Image(image) = &node.content else {
+            return;
+        };
+        if image.vector.is_some() {
+            self.set_notice(
+                "Esta capa ya está vectorizada. Restaura el original para repetir el flujo.",
+                NoticeTone::Info,
+            );
+            cx.notify();
+            return;
+        }
+        let source_id = image.asset.clone();
+        let source_name = node.name.clone();
+        let source_rect = node.rect;
+        let Some(source) = self.assets.get(&source_id).cloned() else {
+            self.set_notice("No se encontró el asset de la imagen.", NoticeTone::Error);
+            cx.notify();
+            return;
+        };
+        if !models::is_installed(&models::U2NET) || !models::is_installed(&models::REALESRGAN) {
+            self.set_notice(
+                "El flujo completo necesita U2-Net y Real-ESRGAN. Descárgalos en Ajustes → Modelos de IA.",
+                NoticeTone::Error,
+            );
+            cx.notify();
+            return;
+        }
+        let (Some(u2net_path), Some(upscaler_path)) = (
+            models::model_path(&models::U2NET),
+            models::model_path(&models::REALESRGAN),
+        ) else {
+            self.set_notice("No se encontró la carpeta de modelos.", NoticeTone::Error);
+            cx.notify();
+            return;
+        };
+        if u64::from(source.width) * u64::from(source.height) * 16 > danva_ai::MAX_UPSCALE_PIXELS {
+            self.set_notice(
+                "La imagen es demasiado grande para el flujo completo.",
+                NoticeTone::Error,
+            );
+            cx.notify();
+            return;
+        }
+        let suggested_scale =
+            ((source_rect.width * 300.0 / self.doc.dpi) / source.width as f32).clamp(1.0, 4.0);
+        let scale = if suggested_scale > 2.0 { 4.0 } else { 2.0 };
+
+        let stage = Arc::new(AtomicU8::new(0));
+        let progress = Arc::new(AtomicU32::new(0));
+        let done = Arc::new(AtomicBool::new(false));
+        let result = Arc::new(Mutex::new(None));
+        let job_stage = stage.clone();
+        let job_progress = progress.clone();
+        let job_done = done.clone();
+        let job_result = result.clone();
+        let source_path = source.path.clone();
+        std::thread::spawn(move || {
+            let outcome: Result<PipelineOutput, String> = (|| {
+                job_stage.store(0, Ordering::SeqCst);
+                let upscaled = danva_ai::upscale(&upscaler_path, &source_path, scale, |value| {
+                    job_progress.store((value * 1000.0).round() as u32, Ordering::Relaxed);
+                })
+                .map_err(|error| format!("Upscale: {error:#}"))?;
+
+                job_stage.store(1, Ordering::SeqCst);
+                job_progress.store(0, Ordering::Relaxed);
+                let cutout = danva_ai::remove_background_rgba(&u2net_path, upscaled)
+                    .map_err(|error| format!("Fondo: {error:#}"))?;
+
+                job_stage.store(2, Ordering::SeqCst);
+                job_progress.store(0, Ordering::Relaxed);
+                let vector = danva_ai::vectorize_rgba(cutout.clone())
+                    .map_err(|error| format!("Vector: {error:#}"))?;
+
+                Ok(PipelineOutput { cutout, vector })
+            })();
+            if let Ok(mut slot) = job_result.lock() {
+                *slot = Some(outcome);
+            }
+            job_done.store(true, Ordering::SeqCst);
+        });
+
+        self.pipeline_job = Some(PipelineJob {
+            node_id: id,
+            source_id,
+            source_name,
+            scale,
+            stage,
+            progress,
+            done,
+            result,
+        });
+        self.set_notice("Flujo completo: upscale → fondo → SVG…", NoticeTone::Info);
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(250))
+                    .await;
+                let finished = this
+                    .update(cx, |editor, cx| {
+                        let finished = editor.poll_pipeline_job(cx);
+                        cx.notify();
+                        finished
+                    })
+                    .unwrap_or(true);
+                if finished {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn poll_pipeline_job(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(job) = &self.pipeline_job else {
+            return true;
+        };
+        if !job.done.load(Ordering::SeqCst) {
+            return false;
+        }
+
+        let result = job.result.lock().ok().and_then(|mut slot| slot.take());
+        let node_id = job.node_id;
+        let source_id = job.source_id.clone();
+        let source_name = job.source_name.clone();
+        let scale = job.scale;
+        self.pipeline_job = None;
+
+        let Some(result) = result else {
+            self.set_notice(
+                "El flujo completo no devolvió resultado.",
+                NoticeTone::Error,
+            );
+            return true;
+        };
+        let output = match result {
+            Ok(output) => output,
+            Err(error) => {
+                self.set_notice(error, NoticeTone::Error);
+                return true;
+            }
+        };
+
+        let still_target = self
+            .doc
+            .node(node_id)
+            .is_some_and(|node| match &node.content {
+                NodeContent::Image(image) => image.asset == source_id,
+                _ => false,
+            });
+        if !still_target {
+            self.set_notice(
+                "La imagen cambió; el flujo completo se descartó.",
+                NoticeTone::Info,
+            );
+            return true;
+        }
+
+        let vector_width = output.vector.width;
+        let vector_height = output.vector.height;
+        let (preview, preview_label, warning) =
+            match self.rasterize_svg(cx, &output.vector.svg, vector_width, vector_height) {
+                Ok(preview) => (preview, "(vector)", None),
+                Err(error) => (output.cutout, "(sin fondo)", Some(error)),
+            };
+        let vector_asset =
+            match self
+                .assets
+                .insert_svg(output.vector.svg, vector_width, vector_height)
+            {
+                Ok(asset) => asset,
+                Err(error) => {
+                    self.set_notice(error, NoticeTone::Error);
+                    return true;
+                }
+            };
+        let preview_asset = match self
+            .assets
+            .insert_rgba(format!("{source_name} {preview_label}"), preview)
+        {
+            Ok(asset) => asset,
+            Err(error) => {
+                self.set_notice(error, NoticeTone::Error);
+                return true;
+            }
+        };
+
+        let before = self.doc.clone();
+        let mut changed = false;
+        if let Some(node) = self.doc.node_mut(node_id)
+            && let NodeContent::Image(image) = &mut node.content
+        {
+            let original = image.original.clone().unwrap_or_else(|| source_id.clone());
+            image.original = Some(original);
+            image.asset = preview_asset.id.clone();
+            image.mask = None;
+            image.vector = Some(vector_asset.id.clone());
+            changed = true;
+        }
+        if changed {
+            self.history.record(before);
+            let had_warning = warning.is_some();
+            let message = if let Some(warning) = warning {
+                format!("Flujo completo listo, pero la vista SVG falló: {warning}")
+            } else {
+                format!("Flujo completo listo · ×{} · fondo · SVG", scale as u32)
+            };
+            self.set_notice(
+                message,
+                if had_warning {
+                    NoticeTone::Info
+                } else {
+                    NoticeTone::Success
+                },
+            );
         }
         true
     }
@@ -3445,6 +3839,15 @@ impl Render for Editor {
             )
             .child(hdivider())
             .child(self.status_bar(window))
+    }
+}
+
+fn pipeline_stage_label(stage: u8) -> &'static str {
+    match stage {
+        0 => "Upscale",
+        1 => "Quitando fondo",
+        2 => "Vectorizando",
+        _ => "Procesando",
     }
 }
 

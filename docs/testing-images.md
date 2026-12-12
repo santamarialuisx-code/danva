@@ -16,7 +16,7 @@ cargo fmt --all -- --check
 
 Resultado esperado:
 
-- **34 tests pasan**: 22 de `danva-core`, 9 de `danva` y 3 de `danva-ai`.
+- **35 tests pasan**: 22 de `danva-core`, 9 de `danva` y 4 de `danva-ai`.
 - Clippy termina sin warnings.
 - `fmt` no reporta cambios.
 
@@ -52,6 +52,9 @@ cargo test -p danva-ai vectorize_generates_an_svg_without_a_model
 
 # Real-ESRGAN 2× (requiere realesrgan-x4plus.onnx local; usa DirectML si está)
 cargo test -p danva-ai upscale_uses_the_local_realesrgan_model
+
+# El matte blanco del recorte no se convierte en borde opaco
+cargo test -p danva-ai vectorize_discards_the_soft_matte_halo
 
 # El AssetStore deduplica SVG y escribe el archivo
 cargo test -p danva assets::tests::inserted_svg_dedupes_and_writes_a_vector_file
@@ -274,14 +277,32 @@ Get-Item $model | Select-Object Length
 
 Esperado: **33 732 421 bytes** y hash **249541812CD304F157C230E5019E2710C3AE91204E7F5BB292CD792B4A44CD0D**.
 
-## 13. Qué queda fuera de esta fase
+## 13. Flujo completo: upscale → fondo → SVG
+
+1. Importa Yoshi y selecciónalo. Comprueba que U2-Net y Real-ESRGAN están instalados.
+2. En el recuadro violeta **FLUJO COMPLETO**, pulsa **Procesar todo · ×2**.
+3. La tarjeta muestra el progreso por etapas:
+   - `Paso 1/3 · Upscale NN%`;
+   - `Paso 2/3 · Quitando fondo…`;
+   - `Paso 3/3 · Vectorizando…`.
+4. Esperado al terminar:
+   - **Nativa: 1466 × 2048 px** y **598 dpi**;
+   - **Vectorial · SVG · 33 KB**;
+   - barra inferior: **Flujo completo listo · ×2 · fondo · SVG**;
+   - **Restaurar original** disponible y un solo `Ctrl+Z` revierte todo.
+5. Haz zoom al 300–400 %: no debe aparecer el halo blanco/dentado del borde sticker anterior.
+6. Pulsa **Guardar SVG…** para exportar el resultado.
+
+El flujo usa el asset visible como entrada: si ya habías upscaleado, el siguiente paso conserva ese upscale. La limpieza del matte se hace **después** del reescalado del SVG para que el nuevo borde suave no se convierta en un contorno opaco.
+
+## 14. Qué queda fuera de esta fase
 
 - Guardar/abrir documentos.
 - Exportar PNG/PDF.
 - Máscara editable con pincel y vista antes/después.
 - Rotación y multi-selección.
 
-## 14. Troubleshooting
+## 15. Troubleshooting
 
 - **No aparece el diálogo de importar:** comprueba que la app tenga foco y vuelve a pulsar `I`.
 - **El drop no hace nada:** suelta dentro del contenido de la ventana, no sobre la barra de título de Windows; verifica que el archivo sea una imagen decodificable.
@@ -298,3 +319,6 @@ Esperado: **33 732 421 bytes** y hash **249541812CD304F157C230E5019E2710C3AE9120
 - **El upscale tarda mucho:** DirectML no está disponible y está usando CPU. Revisa que la GPU y el driver DirectX 12 funcionen; la app cae a CPU automáticamente.
 - **“La imagen es demasiado grande para upscale por IA”:** el resultado 4× supera 32 MP. Usa una imagen menor o restaura el original; para logos, vectoriza en lugar de escalar.
 - **El upscale no mejora una foto borrosa:** Real-ESRGAN inventa detalle plausible; no recupera información que no existe. Para texto y logos, usa VTracer.
+- **Aparecían bordes grises/dentados tipo sticker:** el matte semitransparente del recorte se colaba en VTracer. El vectorizador ahora erosiona el alfa antes de trazar; vuelve a ejecutar el flujo desde el original para regenerar el SVG.
+- **El flujo completo se queda en “Paso 2/3”:** U2-Net está procesando el recorte; en imágenes grandes puede tardar. Todavía no hay cancelación.
+- **No aparece el botón “Procesar todo”:** faltan U2-Net o Real-ESRGAN, o la imagen supera el límite de 32 MP de salida 4×.
