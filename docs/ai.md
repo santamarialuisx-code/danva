@@ -5,16 +5,17 @@
 - ✅ Imágenes, AssetStore con hash de contenido e `ImageNode` no destructivo.
 - ✅ Campo `mask` preparado en `ImageContent` para el recorte por IA.
 - ✅ Inspector con tamaño nativo, DPI efectivo y advertencias de impresión.
-- ✅ **Ajustes → Modelos de IA** con U2-Net: estado, tamaño, licencia, descarga con progreso, verificación SHA-256 y borrado.
+- ✅ **Ajustes → Modelos de IA** con U2-Net y Real-ESRGAN: estado, tamaño, licencia, descarga con progreso, verificación SHA-256 y borrado.
 - ✅ **Quitar fondo** integrado en el inspector de imagen: inferencia local en segundo plano, asset derivado con transparencia, **Restaurar original** y undo.
-- ✅ Sesión de ONNX Runtime y modelo cacheados entre recortes; los assets con extensión `.img` se decodifican por contenido.
+- ✅ **Upscale con Real-ESRGAN x4plus**: 2×/4×, mosaicos de 192 px, DirectML con fallback a CPU, progreso y resultado no destructivo.
+- ✅ Sesiones de ONNX Runtime cacheadas por modelo; los assets con extensión `.img` se decodifican por contenido.
 - ✅ **Vectorización con VTracer 1.0**: trabajo en segundo plano, SVG real guardado en `%LOCALAPPDATA%\Danva\vectors`, vista previa rasterizada a 4× y **Guardar SVG…**.
 - ✅ `ImageContent.vector` conserva el asset SVG; **Restaurar original** limpia el vector y el historial cubre la operación.
 - ✅ Ajustes de trazado pensados para ilustraciones planas: 16 colores, `layer_difference = 32`, filtro de motas y simplificación de curvas.
 - 🔲 UI de máscaras y pincel de refinamiento.
-- 🔲 Upscale con Real-ESRGAN.
+- 🔲 Cancelación de descargas y trabajos en curso.
 - 🔲 Pintar el SVG nativo en el lienzo a cualquier zoom (hoy se usa una vista rasterizada a 4×).
-- 🔲 Cola de trabajos con cancelación y trabajos simultáneos.
+- 🔲 Cola de trabajos con prioridad y varios trabajos simultáneos.
 
 ## Decisiones cerradas
 
@@ -109,10 +110,10 @@ pub struct AiOutput {
 
 ### Runtime local
 
-- **ONNX Runtime** para los modelos de imagen. La primera entrega usa **CPU**; DirectML/CUDA quedan como aceleración opcional.
+- **ONNX Runtime** para los modelos de imagen, con **DirectML** para el upscaler (GPU) y fallback automático a CPU.
 - **VTracer** para vectorización, sin GPU.
 - Un solo entorno de ONNX Runtime por proceso y una sesión cacheada por modelo; `ort` no permite inicializar dos entornos.
-- Upscaling por mosaicos (tiling) para imágenes de imprenta grandes.
+- Upscaling por mosaicos fijos de 192×192 con 16 px de solape. Los tamaños fijos permiten que DirectML especialice el grafo una sola vez.
 
 ### Gestor de modelos
 
@@ -131,7 +132,7 @@ Cada modelo muestra:
 
 Primera carga: la app no trae modelos. Si el usuario intenta usar una función sin el modelo instalado, el aviso lo remite a esta pantalla.
 
-Implementado para U2-Net: estado instalado, tamaño, licencia, descarga con progreso, hash SHA-256 y eliminación. Pendiente: cancelar una descarga en curso y mostrar la aceleración detectada (CPU/DirectML/CUDA).
+Implementado para U2-Net y Real-ESRGAN: estado instalado, tamaño, licencia, descarga con progreso, hash SHA-256 y eliminación. Pendiente: cancelar una descarga en curso y mostrar la aceleración detectada (CPU/DirectML/CUDA).
 
 ## Funciones de la primera fase
 
@@ -154,14 +155,15 @@ Implementado para U2-Net: estado instalado, tamaño, licencia, descarga con prog
 **Entrada**: imagen.
 **Salida**: imagen derivada a mayor resolución.
 
-- Modelo inicial: Real-ESRGAN; alternativa SwinIR si aparece una licencia/calidad mejor.
-- Opciones:
-  - 2x o 4x.
-  - **Objetivo de impresión**: calcular píxeles necesarios según el tamaño físico y los DPI.
-  - Tamaño máximo de salida para evitar archivos imposibles.
-- Tiling automático para imágenes de póster.
-- Barra de progreso y cancelación.
-- Comparador antes/después.
+- ✅ Modelo: **Real-ESRGAN x4plus** (BSD-3-Clause, 34 MB) exportado a ONNX. Se descarga desde Ajustes.
+- ✅ Opciones **2× y 4×**; el modelo siempre infiere a 4× y el resultado 2× se reduce con Lanczos.
+- ✅ **Sugerencia de impresión**: la tarjeta calcula la escala necesaria para 300 dpi según el tamaño colocado.
+- ✅ Límite de **32 MP** de salida 4× para evitar archivos y consumos de memoria imposibles.
+- ✅ Mosaicos de 192×192 con 16 px de solape, preprocesado RGB [0,1] y canal alfa reescalado por separado.
+- ✅ Progreso por mosaico, ejecución en segundo plano y **Restaurar original** / undo.
+- ✅ DirectML en la GPU con fallback a CPU; validado en esta máquina con un tile de 192 en ~0.36 s (GPU) frente a ~4.1 s (CPU).
+- 🔲 Cancelación a mitad del upscale.
+- 🔲 Comparador antes/después.
 - Aviso: la IA inventa detalle; no sustituye una foto original buena.
 - Para texto/logos, recomendar vectorizar en lugar de escalar.
 
@@ -243,14 +245,15 @@ La IA necesita imágenes, máscaras y assets. Por eso el orden técnico es:
 - ✅ Funcionar sin internet una vez descargado el modelo.
 - ✅ No enviar ninguna imagen a ningún servidor.
 - ✅ Vectorizar una imagen, ver la vista previa y guardar el SVG.
+- ✅ Subir resolución 2×/4× con progreso, sin bloquear la UI y con sugerencia de 300 dpi.
+- ✅ Usar DirectML con fallback a CPU.
 - 🔲 Máscara editable y vista antes/después.
-- 🔲 Subir resolución a un objetivo de DPI, con progreso y sin bloquear la UI.
 - 🔲 Renderizar el SVG nativo en el lienzo a cualquier zoom.
 - 🔲 Cancelar descargas y trabajos en curso.
 
 ## Preguntas abiertas
 
 - Modelo definitivo de segmentación (calidad vs licencia).
-- Tamaño máximo de imagen de entrada para upscale.
+- Si conviene añadir el modelo anime 6B como alternativa para ilustración.
 - Cómo exponer los SVG al exportador (la app ya guarda el asset y permite guardarlo; falta el render nativo en el lienzo).
 - Si el usuario quiere procesar lotes de imágenes o solo una a la vez.

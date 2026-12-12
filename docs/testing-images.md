@@ -16,7 +16,7 @@ cargo fmt --all -- --check
 
 Resultado esperado:
 
-- **33 tests pasan**: 22 de `danva-core`, 9 de `danva` y 2 de `danva-ai`.
+- **34 tests pasan**: 22 de `danva-core`, 9 de `danva` y 3 de `danva-ai`.
 - Clippy termina sin warnings.
 - `fmt` no reporta cambios.
 
@@ -49,6 +49,9 @@ cargo test -p danva-ai remove_background_accepts_extensionless_assets
 
 # VTracer genera un SVG sin modelo
 cargo test -p danva-ai vectorize_generates_an_svg_without_a_model
+
+# Real-ESRGAN 2× (requiere realesrgan-x4plus.onnx local; usa DirectML si está)
+cargo test -p danva-ai upscale_uses_the_local_realesrgan_model
 
 # El AssetStore deduplica SVG y escribe el archivo
 cargo test -p danva assets::tests::inserted_svg_dedupes_and_writes_a_vector_file
@@ -172,12 +175,22 @@ Con Yoshi importado:
 2. Esperado:
    - pantalla **Modelos de IA**;
    - tarjeta **U2-Net** con `Quitar fondo · 176 MB · Apache-2.0`;
-   - estado **Instalado** en verde si el modelo ya está en `%LOCALAPPDATA%\Danva\models\u2net.onnx`.
-3. Si no está instalado, pulsa **Descargar U2-Net (176 MB)**. La tarjeta muestra el progreso y el estado pasa a **Instalado** al terminar.
+   - tarjeta **Real-ESRGAN x4plus** con `Subir resolución · 34 MB · BSD-3-Clause`;
+   - estado **Instalado** en verde si los modelos ya están en `%LOCALAPPDATA%\Danva\models`.
+3. Si no están instalados, pulsa **Descargar U2-Net (176 MB)** o **Descargar Real-ESRGAN (34 MB)**. La tarjeta muestra el progreso y el estado pasa a **Instalado** al terminar.
 4. **Eliminar modelo** borra el archivo; el botón de descarga vuelve a aparecer.
 5. **← Volver** regresa al editor.
 
-La descarga usa `curl.exe`, se escribe primero en un archivo `.part` y se verifica el **SHA-256** antes de moverlo a su ruta final. Después de instalar el modelo, Danva funciona sin internet.
+La descarga usa `curl.exe`, se escribe primero en un archivo `.part` y se verifica el **SHA-256** antes de moverlo a su ruta final. Después de instalar los modelos, Danva funciona sin internet.
+
+Archivos esperados:
+
+```powershell
+Get-ChildItem "$env:LOCALAPPDATA\Danva\models" | Select-Object Name, Length
+```
+
+- `u2net.onnx` → 175 997 641 bytes.
+- `realesrgan-x4plus.onnx` → 33 732 421 bytes.
 
 ## 10. Quitar fondo con U2-Net
 
@@ -233,15 +246,42 @@ Get-Content $svg.FullName -TotalCount 3
 
 Esperado: una cabecera XML, `<svg …>` con `width`/`height` y un tamaño de decenas de KB para una ilustración plana.
 
-## 12. Qué queda fuera de esta fase
+## 12. Subir resolución con Real-ESRGAN
+
+1. Importa Yoshi y selecciónalo.
+2. En **IA LOCAL → Subir resolución**, esperado:
+   - **Real-ESRGAN listo** en verde;
+   - `2× → 1470 × 2054 · 4× → 2940 × 4108`;
+   - sugerencia **“300 dpi cubierto…”** porque Yoshi ya entra nativo.
+3. Pulsa **Upscalear 2×**. El trabajo corre en segundo plano; la tarjeta muestra el porcentaje y una barra.
+4. Esperado al terminar:
+   - **Nativa: 1470 × 2054 px** y **600 dpi**;
+   - **Archivo: `yoshi (2×) · 1.2 MB`**;
+   - estado **Upscale ×2 listo · 1470 × 2054 px**;
+   - aparece **Restaurar original**.
+5. **Restaurar original** o `Ctrl+Z` vuelven a `yoshi.jpg · 0.1 MB`.
+6. **Upscalear 4×** desde el original genera 2940 × 4108 px. El límite es **32 MP de salida 4×**, así que una imagen de más de ~2 MP mostrará un aviso.
+
+Rendimiento observado con DirectML: un mosaico de 192×192 tarda ~0.36 s; con CPU ~4.1 s. Yoshi 735×1027 usa 35 mosaicos (5×7). Si DirectML no está disponible, la consola muestra el fallback y el trabajo continúa en CPU.
+
+Comprobar el modelo instalado:
+
+```powershell
+$model = "$env:LOCALAPPDATA\Danva\models\realesrgan-x4plus.onnx"
+Get-Item $model | Select-Object Length
+(Get-FileHash -Algorithm SHA256 $model).Hash
+```
+
+Esperado: **33 732 421 bytes** y hash **249541812CD304F157C230E5019E2710C3AE91204E7F5BB292CD792B4A44CD0D**.
+
+## 13. Qué queda fuera de esta fase
 
 - Guardar/abrir documentos.
 - Exportar PNG/PDF.
 - Máscara editable con pincel y vista antes/después.
-- Upscale.
 - Rotación y multi-selección.
 
-## 13. Troubleshooting
+## 14. Troubleshooting
 
 - **No aparece el diálogo de importar:** comprueba que la app tenga foco y vuelve a pulsar `I`.
 - **El drop no hace nada:** suelta dentro del contenido de la ventana, no sobre la barra de título de Windows; verifica que el archivo sea una imagen decodificable.
@@ -254,3 +294,7 @@ Esperado: una cabecera XML, `<svg …>` con `width`/`height` y un tamaño de dec
 - **El SVG vectorizado incluye el fondo blanco:** vectoriza el recorte, no la imagen original. Pulsa primero **Quitar fondo**.
 - **El SVG se ve algo blando a más de 400 %:** la vista previa se rasteriza a 4× para el lienzo; el archivo SVG guardado sigue siendo vectorial y se puede ampliar sin pérdida.
 - **“No se pudo guardar el SVG”:** elige una carpeta con permisos de escritura (Escritorio o Documentos), no una unidad protegida.
+- **“Real-ESRGAN no está instalado”:** abre ⚙ → Modelos de IA y descarga el modelo (34 MB).
+- **El upscale tarda mucho:** DirectML no está disponible y está usando CPU. Revisa que la GPU y el driver DirectX 12 funcionen; la app cae a CPU automáticamente.
+- **“La imagen es demasiado grande para upscale por IA”:** el resultado 4× supera 32 MP. Usa una imagen menor o restaura el original; para logos, vectoriza en lugar de escalar.
+- **El upscale no mejora una foto borrosa:** Real-ESRGAN inventa detalle plausible; no recupera información que no existe. Para texto y logos, usa VTracer.

@@ -4,12 +4,13 @@
 //! convolution ops (unlike BiRefNet's DeformConv) and therefore works with
 //! DirectML/CPU ONNX Runtime builds.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
 use anyhow::{Context, Result};
 use image::imageops::FilterType;
-use image::{GrayImage, Luma, RgbaImage};
+use image::{GrayImage, Luma, RgbImage, RgbaImage};
 use ort::environment::Environment;
 use ort::session::Session;
 use ort::value::Tensor;
@@ -21,6 +22,12 @@ const IMAGENET_STD: [f32; 3] = [0.229, 0.224, 0.225];
 /// vector result scales to the document anyway.
 pub const MAX_VECTOR_DIMENSION: u32 = 2048;
 pub const MAX_VECTOR_COLORS: usize = 16;
+/// Real-ESRGAN is trained as a 4× model. Tiles are fixed so DirectML can
+/// specialize the graph once, and overlap avoids seams between tiles.
+pub const UPSCALE_TILE: u32 = 192;
+const UPSCALE_OVERLAP: u32 = 16;
+const UPSCALE_CORE: u32 = UPSCALE_TILE - UPSCALE_OVERLAP * 2;
+pub const MAX_UPSCALE_PIXELS: u64 = 32_000_000;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VectorImage {
@@ -30,15 +37,24 @@ pub struct VectorImage {
 }
 
 /// ONNX Runtime allows a single environment per process, and loading the
-/// 176 MB U2-Net model takes a while, so keep one session alive and reuse it.
-struct Engine {
-    _environment: Environment,
-    model_path: PathBuf,
+/// models takes a while, so keep one environment and one session per model.
+struct LoadedModel {
     input_name: String,
     session: Session,
 }
 
+struct Engine {
+    _environment: Environment,
+    models: HashMap<PathBuf, LoadedModel>,
+}
+
 static ENGINE: OnceLock<Mutex<Option<Engine>>> = OnceLock::new();
+
+#[derive(Clone, Copy, Default)]
+struct ModelLoadOptions {
+    directml: bool,
+    fixed_size: Option<(u32, u32)>,
+}
 
 /// Run U2-Net on an image and save an RGBA PNG with the background removed.
 pub fn remove_background(model_path: &Path, input_path: &Path, output_path: &Path) -> Result<()> {
@@ -110,6 +126,148 @@ pub fn vectorize(input_path: &Path) -> Result<VectorImage> {
     Ok(VectorImage { svg, width, height })
 }
 
+/// Upscale a raster asset with Real-ESRGAN. The model always produces 4×; if
+/// `target_scale` is lower, the 4× result is downscaled with Lanczos.
+///
+/// Processing is tiled with overlap to keep memory bounded and to let DirectML
+/// reuse a single specialized 192×192 graph.
+pub fn upscale(
+    model_path: &Path,
+    input_path: &Path,
+    target_scale: f32,
+    progress: impl Fn(f32) + Send,
+) -> Result<RgbaImage> {
+    let source = open_rgba(input_path)?;
+    let (width, height) = source.dimensions();
+    if width == 0 || height == 0 {
+        anyhow::bail!("La imagen no tiene dimensiones válidas");
+    }
+    let target_scale = target_scale.clamp(1.0, 4.0);
+    let out4_width = width * 4;
+    let out4_height = height * 4;
+    if u64::from(out4_width) * u64::from(out4_height) > MAX_UPSCALE_PIXELS {
+        anyhow::bail!(
+            "La imagen es demasiado grande para upscale por IA (máximo {} megapíxeles de salida 4×)",
+            MAX_UPSCALE_PIXELS / 1_000_000
+        );
+    }
+
+    let tile = UPSCALE_TILE;
+    let core = UPSCALE_CORE;
+    let overlap = UPSCALE_OVERLAP;
+    let columns = width.div_ceil(core);
+    let rows = height.div_ceil(core);
+    let tile_count = u64::from(columns) * u64::from(rows);
+    let mut rgb4 = vec![0u8; (out4_width * out4_height * 3) as usize];
+    let tile_size = tile as usize;
+
+    for tile_y in 0..rows {
+        for tile_x in 0..columns {
+            let core_x = tile_x * core;
+            let core_y = tile_y * core;
+            let core_width = (width - core_x).min(core);
+            let core_height = (height - core_y).min(core);
+            let origin_x = core_x as i32 - overlap as i32;
+            let origin_y = core_y as i32 - overlap as i32;
+
+            let mut patch = vec![0f32; 3 * tile_size * tile_size];
+            for y in 0..tile {
+                let source_y = (origin_y + y as i32).clamp(0, height as i32 - 1) as u32;
+                for x in 0..tile {
+                    let source_x = (origin_x + x as i32).clamp(0, width as i32 - 1) as u32;
+                    let pixel = source.get_pixel(source_x, source_y);
+                    for channel in 0..3 {
+                        patch[channel * tile_size * tile_size
+                            + y as usize * tile_size
+                            + x as usize] = pixel[channel] as f32 / 255.0;
+                    }
+                }
+            }
+
+            with_model(
+                model_path,
+                ModelLoadOptions {
+                    directml: true,
+                    fixed_size: Some((tile, tile)),
+                },
+                |model| {
+                    let input_name = model.input_name.clone();
+                    let input = Tensor::from_array((
+                        [1usize, 3, tile_size, tile_size],
+                        std::mem::take(&mut patch),
+                    ))
+                    .context("No se pudo crear el tensor de upscale")?;
+                    let outputs = model
+                        .session
+                        .run(ort::inputs![input_name.as_str() => input])
+                        .context("Falló la inferencia de Real-ESRGAN")?;
+                    let prediction = outputs[0]
+                        .try_extract_array::<f32>()
+                        .context("La salida de Real-ESRGAN no es un tensor f32")?;
+                    let shape = prediction.shape();
+                    if shape.len() != 4 || shape[1] != 3 {
+                        anyhow::bail!("La salida de Real-ESRGAN tiene una forma inesperada");
+                    }
+                    let prediction_height = shape[2];
+                    let prediction_width = shape[3];
+                    let offset_x = (core_x as i32 - origin_x) as usize * 4;
+                    let offset_y = (core_y as i32 - origin_y) as usize * 4;
+                    let copy_width = core_width as usize * 4;
+                    let copy_height = core_height as usize * 4;
+                    if offset_x + copy_width > prediction_width
+                        || offset_y + copy_height > prediction_height
+                    {
+                        anyhow::bail!("La salida de Real-ESRGAN no cubre el mosaico");
+                    }
+
+                    for y in 0..copy_height {
+                        let output_y = core_y as usize * 4 + y;
+                        let prediction_y = offset_y + y;
+                        for x in 0..copy_width {
+                            let output_x = core_x as usize * 4 + x;
+                            let prediction_x = offset_x + x;
+                            let destination = (output_y * out4_width as usize + output_x) * 3;
+                            for channel in 0..3 {
+                                let value = prediction[[0, channel, prediction_y, prediction_x]]
+                                    .clamp(0.0, 1.0);
+                                rgb4[destination + channel] = (value * 255.0).round() as u8;
+                            }
+                        }
+                    }
+                    Ok(())
+                },
+            )?;
+
+            let done = (tile_y * columns + tile_x + 1) as f32 / tile_count as f32;
+            progress(done);
+        }
+    }
+
+    let alpha_source = GrayImage::from_fn(width, height, |x, y| Luma([source.get_pixel(x, y)[3]]));
+    let alpha4 =
+        image::imageops::resize(&alpha_source, out4_width, out4_height, FilterType::Lanczos3);
+    let target_width = ((width as f32 * target_scale).round() as u32).max(1);
+    let target_height = ((height as f32 * target_scale).round() as u32).max(1);
+    let rgb4 = RgbImage::from_raw(out4_width, out4_height, rgb4)
+        .ok_or_else(|| anyhow::anyhow!("No se pudo construir la imagen escalada"))?;
+
+    let (rgb, alpha) = if target_scale >= 3.999 {
+        (rgb4, alpha4)
+    } else {
+        (
+            image::imageops::resize(&rgb4, target_width, target_height, FilterType::Lanczos3),
+            image::imageops::resize(&alpha4, target_width, target_height, FilterType::Lanczos3),
+        )
+    };
+
+    let mut output = RgbaImage::new(target_width, target_height);
+    for (pixel, (rgb, alpha)) in output.pixels_mut().zip(rgb.pixels().zip(alpha.pixels())) {
+        pixel.0 = [rgb[0], rgb[1], rgb[2], alpha[0]];
+    }
+    progress(1.0);
+    Ok(output)
+}
+
 fn open_rgba(path: &Path) -> Result<RgbaImage> {
     // Assets are content-addressed with a generic `.img` extension, so detect
     // the real format from the file contents instead of trusting the suffix.
@@ -122,64 +280,120 @@ fn open_rgba(path: &Path) -> Result<RgbaImage> {
         .to_rgba8())
 }
 
-fn run_mask(model_path: &Path, tensor_data: Vec<f32>) -> Result<GrayImage> {
+fn with_model<T>(
+    model_path: &Path,
+    options: ModelLoadOptions,
+    run: impl FnOnce(&mut LoadedModel) -> Result<T>,
+) -> Result<T> {
     let lock = ENGINE.get_or_init(|| Mutex::new(None));
     let mut guard = lock
         .lock()
         .map_err(|_| anyhow::anyhow!("El motor de IA quedó bloqueado"))?;
+    if guard.is_none() {
+        let environment = ort::init()
+            .with_name("danva")
+            .build()
+            .context("No se pudo iniciar ONNX Runtime")?;
+        *guard = Some(Engine {
+            _environment: environment,
+            models: HashMap::new(),
+        });
+    }
 
-    let needs_load = match guard.as_ref() {
-        Some(engine) => engine.model_path != model_path,
-        None => true,
-    };
-    if needs_load {
-        let environment = match guard.as_ref() {
-            Some(engine) => engine._environment.clone(),
-            None => ort::init()
-                .with_name("danva")
-                .build()
-                .context("No se pudo iniciar ONNX Runtime")?,
-        };
-        let session = Session::builder(&environment)
-            .context("No se pudo crear la sesión de ONNX Runtime")?
-            .commit_from_file(model_path)
-            .with_context(|| format!("No se pudo cargar el modelo {}", model_path.display()))?;
+    let engine = guard.as_mut().expect("engine initialized above");
+    if !engine.models.contains_key(model_path) {
+        let session = create_session(&engine._environment, model_path, options)?;
         let input_name = session
             .inputs()
             .first()
             .context("El modelo no declara entradas")?
             .name()
             .to_string();
-        *guard = Some(Engine {
-            _environment: environment,
-            model_path: model_path.to_path_buf(),
-            input_name,
-            session,
-        });
+        engine.models.insert(
+            model_path.to_path_buf(),
+            LoadedModel {
+                input_name,
+                session,
+            },
+        );
     }
 
-    let engine = guard.as_mut().expect("engine initialized above");
-    let input_name = engine.input_name.clone();
-    let input = Tensor::from_array((
-        [
-            1usize,
-            3,
-            U2NET_INPUT_SIZE as usize,
-            U2NET_INPUT_SIZE as usize,
-        ],
-        tensor_data,
-    ))
-    .context("No se pudo crear el tensor de entrada")?;
+    run(engine
+        .models
+        .get_mut(model_path)
+        .expect("model inserted above"))
+}
 
-    let outputs = engine
-        .session
-        .run(ort::inputs![input_name.as_str() => input])
-        .context("Falló la inferencia de U2-Net")?;
-    let prediction = outputs[0]
-        .try_extract_array::<f32>()
-        .context("La salida del modelo no es un tensor f32")?;
+fn create_session(
+    environment: &Environment,
+    model_path: &Path,
+    options: ModelLoadOptions,
+) -> Result<Session> {
+    let cpu_session = || -> Result<Session> {
+        Session::builder(environment)
+            .map_err(|error| {
+                anyhow::anyhow!("No se pudo crear la sesión de ONNX Runtime: {error}")
+            })?
+            .commit_from_file(model_path)
+            .with_context(|| format!("No se pudo cargar el modelo {}", model_path.display()))
+    };
 
-    Ok(normalized_mask(&prediction))
+    if !options.directml {
+        return cpu_session();
+    }
+
+    let directml_session = (|| -> Result<Session> {
+        let mut builder = Session::builder(environment)
+            .map_err(|error| {
+                anyhow::anyhow!("No se pudo crear la sesión de ONNX Runtime: {error}")
+            })?
+            .with_execution_providers([ort::ep::DirectML::default().build()])
+            .map_err(|error| anyhow::anyhow!("DirectML no está disponible: {error}"))?;
+        if let Some((width, height)) = options.fixed_size {
+            builder = builder
+                .with_dimension_override("height", i64::from(height))
+                .map_err(|error| anyhow::anyhow!("No se pudo fijar la altura: {error}"))?
+                .with_dimension_override("width", i64::from(width))
+                .map_err(|error| anyhow::anyhow!("No se pudo fijar el ancho: {error}"))?;
+        }
+        builder
+            .commit_from_file(model_path)
+            .with_context(|| format!("No se pudo cargar el modelo {}", model_path.display()))
+    })();
+
+    match directml_session {
+        Ok(session) => Ok(session),
+        Err(error) => {
+            eprintln!("DirectML no disponible para este modelo; usando CPU: {error:#}");
+            cpu_session()
+        }
+    }
+}
+
+fn run_mask(model_path: &Path, tensor_data: Vec<f32>) -> Result<GrayImage> {
+    with_model(model_path, ModelLoadOptions::default(), |model| {
+        let input_name = model.input_name.clone();
+        let input = Tensor::from_array((
+            [
+                1usize,
+                3,
+                U2NET_INPUT_SIZE as usize,
+                U2NET_INPUT_SIZE as usize,
+            ],
+            tensor_data,
+        ))
+        .context("No se pudo crear el tensor de entrada")?;
+
+        let outputs = model
+            .session
+            .run(ort::inputs![input_name.as_str() => input])
+            .context("Falló la inferencia de U2-Net")?;
+        let prediction = outputs[0]
+            .try_extract_array::<f32>()
+            .context("La salida del modelo no es un tensor f32")?;
+
+        Ok(normalized_mask(&prediction))
+    })
 }
 
 /// U2-Net preprocessing: RGB, ImageNet mean/std, NCHW, 320x320.
@@ -241,6 +455,42 @@ mod tests {
             })?;
         let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../test-assets/yoshi.jpg");
         fixture.exists().then_some((model, fixture))
+    }
+
+    #[test]
+    fn upscale_uses_the_local_realesrgan_model() {
+        let Some(model) = realesrgan_model() else {
+            return;
+        };
+        let directory = std::env::temp_dir().join("danva-ai-test-upscale");
+        let _ = std::fs::remove_dir_all(&directory);
+        std::fs::create_dir_all(&directory).unwrap();
+
+        let image = RgbaImage::from_pixel(32, 32, image::Rgba([220, 30, 20, 255]));
+        let input = directory.join("red.img");
+        image
+            .save_with_format(&input, image::ImageFormat::Png)
+            .unwrap();
+
+        let output = upscale(&model, &input, 2.0, |_| {}).unwrap();
+        assert_eq!(output.dimensions(), (64, 64));
+        let pixel = output.get_pixel(32, 32);
+        assert!(pixel[0] > 200);
+        assert!(pixel[1] < 40);
+        assert_eq!(pixel[3], 255);
+
+        let _ = std::fs::remove_dir_all(directory);
+    }
+
+    fn realesrgan_model() -> Option<PathBuf> {
+        std::env::var_os("LOCALAPPDATA")
+            .map(PathBuf::from)
+            .map(|root| {
+                root.join("Danva")
+                    .join("models")
+                    .join("realesrgan-x4plus.onnx")
+            })
+            .filter(|path| path.exists())
     }
 
     #[test]

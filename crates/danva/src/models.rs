@@ -29,6 +29,16 @@ pub const U2NET: ModelInfo = ModelInfo {
     license: "Apache-2.0",
 };
 
+pub const REALESRGAN: ModelInfo = ModelInfo {
+    name: "Real-ESRGAN x4plus",
+    task: "Subir resolución",
+    file_name: "realesrgan-x4plus.onnx",
+    url: "https://huggingface.co/julienkay/Real-ESRGAN-onnx/resolve/main/onnx/RealESRGAN_x4plus.onnx",
+    size: 33_732_421,
+    sha256: "249541812CD304F157C230E5019E2710C3AE91204E7F5BB292CD792B4A44CD0D",
+    license: "BSD-3-Clause",
+};
+
 pub fn models_directory() -> Option<PathBuf> {
     std::env::var_os("LOCALAPPDATA").map(|root| PathBuf::from(root).join("Danva").join("models"))
 }

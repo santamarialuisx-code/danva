@@ -2,7 +2,7 @@ use std::cell::Cell;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -104,6 +104,7 @@ enum DragState {
 }
 
 struct DownloadState {
+    model: &'static models::ModelInfo,
     received: Arc<AtomicU64>,
     total: u64,
     done: Arc<AtomicBool>,
@@ -124,6 +125,16 @@ struct VectorJob {
     source_name: String,
     done: Arc<AtomicBool>,
     result: Arc<Mutex<Option<Result<danva_ai::VectorImage, String>>>>,
+}
+
+struct UpscaleJob {
+    node_id: NodeId,
+    source_id: AssetId,
+    source_name: String,
+    scale: f32,
+    progress: Arc<AtomicU32>,
+    done: Arc<AtomicBool>,
+    result: Arc<Mutex<Option<Result<image::RgbaImage, String>>>>,
 }
 
 impl DragState {
@@ -161,6 +172,7 @@ pub struct Editor {
     download: Option<DownloadState>,
     background_job: Option<BackgroundJob>,
     vector_job: Option<VectorJob>,
+    upscale_job: Option<UpscaleJob>,
     viewport: Rc<Cell<Viewport>>,
     auto_fit: Rc<Cell<bool>>,
     canvas_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
@@ -197,6 +209,7 @@ impl Editor {
             download: None,
             background_job: None,
             vector_job: None,
+            upscale_job: None,
             viewport: Rc::new(Cell::new(Viewport::default())),
             auto_fit: Rc::new(Cell::new(true)),
             canvas_bounds: Rc::new(Cell::new(None)),
@@ -808,7 +821,7 @@ impl Editor {
             }
             NodeContent::Image(image) => {
                 panel = panel.child(self.image_info(&image, rect));
-                panel = panel.child(self.ai_card(&image, cx));
+                panel = panel.child(self.ai_card(&image, rect, cx));
             }
         }
 
@@ -862,19 +875,28 @@ impl Editor {
         panel
     }
 
-    fn ai_card(&self, image: &danva_core::ImageContent, cx: &mut Context<Self>) -> Div {
+    fn ai_card(&self, image: &danva_core::ImageContent, rect: Rect, cx: &mut Context<Self>) -> Div {
         let installed = models::is_installed(&models::U2NET);
+        let upscaler_installed = models::is_installed(&models::REALESRGAN);
         let background_busy = self.background_job.is_some();
         let vector_busy = self.vector_job.is_some();
-        let ai_busy = background_busy || vector_busy;
+        let upscale_busy = self.upscale_job.is_some();
+        let ai_busy = background_busy || vector_busy || upscale_busy;
         let vector = image
             .vector
             .as_ref()
             .and_then(|id| self.assets.get_vector(id));
+        let asset = self.assets.get(&image.asset);
+        let effective = asset
+            .map(|asset| effective_dpi(asset.width, self.doc.dpi, rect.width))
+            .unwrap_or(0.0);
+        let suggested_scale = asset
+            .map(|asset| ((rect.width * 300.0 / self.doc.dpi) / asset.width as f32).clamp(1.0, 4.0))
+            .unwrap_or(2.0);
 
         let background_status = if background_busy {
             ("Procesando…", theme::ACCENT)
-        } else if vector_busy {
+        } else if ai_busy {
             ("Espera…", theme::DIM)
         } else if installed {
             ("U2-Net listo", theme::OK)
@@ -943,6 +965,138 @@ impl Editor {
                     cx,
                     Self::restore_image_original,
                 )));
+            }
+        }
+
+        let upscale_status = if vector.is_some() {
+            ("Vectorial", theme::OK)
+        } else if upscale_busy {
+            ("Procesando…", theme::ACCENT)
+        } else if upscaler_installed {
+            ("Real-ESRGAN listo", theme::OK)
+        } else {
+            ("Modelo no instalado", theme::DIM)
+        };
+
+        card = card
+            .child(div().h(px(1.0)).w_full().bg(rgb(theme::BORDER)))
+            .child(
+                div()
+                    .flex()
+                    .justify_between()
+                    .items_center()
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child("Subir resolución"),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(upscale_status.1))
+                            .child(upscale_status.0),
+                    ),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(theme::MUTED))
+                    .child("Real-ESRGAN 4× por mosaicos. Conserva la transparencia."),
+            );
+
+        if vector.is_some() {
+            card = card.child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(theme::DIM))
+                    .child("Esta capa ya es vectorial; el SVG no necesita upscale."),
+            );
+        } else if let Some(job) = &self.upscale_job {
+            let progress = job.progress.load(Ordering::Relaxed) as f32 / 10.0;
+            card = card
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(theme::ACCENT))
+                        .child(format!("Upscale ×{:.0} · {progress:.0}%", job.scale)),
+                )
+                .child(
+                    div()
+                        .w(px(220.0))
+                        .h(px(6.0))
+                        .rounded_full()
+                        .bg(rgb(theme::PANEL_HOVER))
+                        .child(
+                            div()
+                                .w(px(220.0 * (progress / 100.0).clamp(0.0, 1.0)))
+                                .h_full()
+                                .rounded_full()
+                                .bg(rgb(theme::ACCENT)),
+                        ),
+                );
+        } else if !ai_busy {
+            if upscaler_installed {
+                if let Some(asset) = asset {
+                    let upscale_possible = u64::from(asset.width) * u64::from(asset.height) * 16
+                        <= danva_ai::MAX_UPSCALE_PIXELS;
+                    if upscale_possible {
+                        let target_hint = if effective >= 300.0 {
+                            "300 dpi cubierto. Puedes añadir detalle con 2× o 4×.".to_string()
+                        } else if suggested_scale >= 3.99 {
+                            "Para 300 dpi necesitas ×4.".to_string()
+                        } else {
+                            format!("Para 300 dpi necesitas ×{suggested_scale:.1}.")
+                        };
+                        card = card
+                            .child(div().text_xs().text_color(rgb(theme::DIM)).child(format!(
+                                "2× → {} × {} · 4× → {} × {}",
+                                asset.width * 2,
+                                asset.height * 2,
+                                asset.width * 4,
+                                asset.height * 4
+                            )))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(rgb(theme::MUTED))
+                                    .child(target_hint),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .gap_2()
+                                    .child(self.action_button(
+                                        "upscale-2x",
+                                        "Upscalear 2×",
+                                        false,
+                                        cx,
+                                        Self::upscale_2x,
+                                    ))
+                                    .child(self.action_button(
+                                        "upscale-4x",
+                                        "Upscalear 4×",
+                                        false,
+                                        cx,
+                                        Self::upscale_4x,
+                                    )),
+                            );
+                    } else {
+                        card = card.child(
+                            div()
+                                .text_xs()
+                                .text_color(rgb(theme::WARN))
+                                .child("La imagen ya es demasiado grande para otro upscale por IA (límite ~2 MP de origen)."),
+                        );
+                    }
+                }
+            } else {
+                card = card.child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(theme::DIM))
+                        .child("Descarga Real-ESRGAN (34 MB) en Ajustes → Modelos de IA."),
+                );
             }
         }
 
@@ -1025,8 +1179,9 @@ impl Editor {
     }
 
     fn remove_background(&mut self, cx: &mut Context<Self>) {
-        if self.background_job.is_some() {
-            self.set_notice("Ya hay un recorte en curso.", NoticeTone::Error);
+        if self.background_job.is_some() || self.vector_job.is_some() || self.upscale_job.is_some()
+        {
+            self.set_notice("Ya hay un trabajo de IA en curso.", NoticeTone::Error);
             cx.notify();
             return;
         }
@@ -1193,7 +1348,8 @@ impl Editor {
     }
 
     fn vectorize_image(&mut self, cx: &mut Context<Self>) {
-        if self.background_job.is_some() || self.vector_job.is_some() {
+        if self.background_job.is_some() || self.vector_job.is_some() || self.upscale_job.is_some()
+        {
             self.set_notice("Ya hay un trabajo de IA en curso.", NoticeTone::Error);
             cx.notify();
             return;
@@ -1360,6 +1516,201 @@ impl Editor {
         true
     }
 
+    fn upscale_2x(&mut self, cx: &mut Context<Self>) {
+        self.upscale_with_scale(2.0, cx);
+    }
+
+    fn upscale_4x(&mut self, cx: &mut Context<Self>) {
+        self.upscale_with_scale(4.0, cx);
+    }
+
+    fn upscale_with_scale(&mut self, scale: f32, cx: &mut Context<Self>) {
+        if self.background_job.is_some() || self.vector_job.is_some() || self.upscale_job.is_some()
+        {
+            self.set_notice("Ya hay un trabajo de IA en curso.", NoticeTone::Error);
+            cx.notify();
+            return;
+        }
+        let Some(id) = self.selection else {
+            return;
+        };
+        let Some(node) = self.doc.node(id) else {
+            return;
+        };
+        let NodeContent::Image(image) = &node.content else {
+            return;
+        };
+        if image.vector.is_some() {
+            self.set_notice(
+                "Esta capa ya es vectorial; el SVG no necesita upscale.",
+                NoticeTone::Info,
+            );
+            cx.notify();
+            return;
+        }
+        let source_id = image.asset.clone();
+        let source_name = node.name.clone();
+        let Some(source) = self.assets.get(&source_id).cloned() else {
+            self.set_notice(
+                "No se encontró el asset original de la imagen.",
+                NoticeTone::Error,
+            );
+            cx.notify();
+            return;
+        };
+        if !models::is_installed(&models::REALESRGAN) {
+            self.set_notice(
+                "Real-ESRGAN no está instalado. Abre Ajustes → Modelos de IA.",
+                NoticeTone::Error,
+            );
+            cx.notify();
+            return;
+        }
+        let Some(model_path) = models::model_path(&models::REALESRGAN) else {
+            self.set_notice("No se encontró la carpeta de modelos.", NoticeTone::Error);
+            cx.notify();
+            return;
+        };
+        if u64::from(source.width) * u64::from(source.height) * 16 > danva_ai::MAX_UPSCALE_PIXELS {
+            self.set_notice(
+                "La imagen es demasiado grande para upscale por IA. Restaura el original o usa una imagen más pequeña.",
+                NoticeTone::Error,
+            );
+            cx.notify();
+            return;
+        }
+        let scale = scale.clamp(2.0, 4.0);
+
+        let progress = Arc::new(AtomicU32::new(0));
+        let done = Arc::new(AtomicBool::new(false));
+        let result = Arc::new(Mutex::new(None));
+        let job_progress = progress.clone();
+        let job_done = done.clone();
+        let job_result = result.clone();
+        let source_path = source.path.clone();
+        std::thread::spawn(move || {
+            let output = danva_ai::upscale(&model_path, &source_path, scale, move |value| {
+                job_progress.store((value * 1000.0).round() as u32, Ordering::Relaxed);
+            })
+            .map_err(|error| format!("Real-ESRGAN falló: {error:#}"));
+            if let Ok(mut slot) = job_result.lock() {
+                *slot = Some(output);
+            }
+            job_done.store(true, Ordering::SeqCst);
+        });
+
+        self.upscale_job = Some(UpscaleJob {
+            node_id: id,
+            source_id,
+            source_name,
+            scale,
+            progress,
+            done,
+            result,
+        });
+        self.set_notice(
+            format!("Subiendo resolución ×{scale:.0} con Real-ESRGAN…"),
+            NoticeTone::Info,
+        );
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(200))
+                    .await;
+                let finished = this
+                    .update(cx, |editor, cx| {
+                        let finished = editor.poll_upscale_job();
+                        cx.notify();
+                        finished
+                    })
+                    .unwrap_or(true);
+                if finished {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn poll_upscale_job(&mut self) -> bool {
+        let Some(job) = &self.upscale_job else {
+            return true;
+        };
+        if !job.done.load(Ordering::SeqCst) {
+            return false;
+        }
+
+        let result = job.result.lock().ok().and_then(|mut slot| slot.take());
+        let node_id = job.node_id;
+        let source_id = job.source_id.clone();
+        let source_name = job.source_name.clone();
+        let scale = job.scale;
+        self.upscale_job = None;
+
+        let Some(result) = result else {
+            self.set_notice("Real-ESRGAN no devolvió resultado.", NoticeTone::Error);
+            return true;
+        };
+        let rgba = match result {
+            Ok(rgba) => rgba,
+            Err(error) => {
+                self.set_notice(error, NoticeTone::Error);
+                return true;
+            }
+        };
+        let output_width = rgba.width();
+        let output_height = rgba.height();
+
+        let still_target = self
+            .doc
+            .node(node_id)
+            .is_some_and(|node| match &node.content {
+                NodeContent::Image(image) => image.asset == source_id,
+                _ => false,
+            });
+        if !still_target {
+            self.set_notice(
+                "La imagen cambió; el upscale se descartó.",
+                NoticeTone::Info,
+            );
+            return true;
+        }
+
+        match self
+            .assets
+            .insert_rgba(format!("{source_name} ({}×)", scale as u32), rgba)
+        {
+            Ok(upscaled) => {
+                let before = self.doc.clone();
+                let mut changed = false;
+                if let Some(node) = self.doc.node_mut(node_id)
+                    && let NodeContent::Image(image) = &mut node.content
+                {
+                    let original = image.original.clone().unwrap_or_else(|| source_id.clone());
+                    image.original = Some(original);
+                    image.asset = upscaled.id.clone();
+                    image.mask = None;
+                    image.vector = None;
+                    changed = true;
+                }
+                if changed {
+                    self.history.record(before);
+                    self.set_notice(
+                        format!(
+                            "Upscale ×{} listo · {} × {} px",
+                            scale as u32, output_width, output_height
+                        ),
+                        NoticeTone::Success,
+                    );
+                }
+            }
+            Err(error) => self.set_notice(error, NoticeTone::Error),
+        }
+        true
+    }
+
     fn rasterize_svg(
         &self,
         cx: &mut Context<Self>,
@@ -1476,8 +1827,20 @@ impl Editor {
         cx.notify();
     }
 
-    fn start_model_download(&mut self, cx: &mut Context<Self>) {
-        if self.download.is_some() || models::is_installed(&models::U2NET) {
+    fn download_u2net(&mut self, cx: &mut Context<Self>) {
+        self.start_model_download_for(&models::U2NET, cx);
+    }
+
+    fn download_realesrgan(&mut self, cx: &mut Context<Self>) {
+        self.start_model_download_for(&models::REALESRGAN, cx);
+    }
+
+    fn start_model_download_for(
+        &mut self,
+        model: &'static models::ModelInfo,
+        cx: &mut Context<Self>,
+    ) {
+        if self.download.is_some() || models::is_installed(model) {
             return;
         }
         let received = Arc::new(AtomicU64::new(0));
@@ -1487,7 +1850,7 @@ impl Editor {
         let finished = done.clone();
         let failure = error.clone();
         std::thread::spawn(move || {
-            let result = models::download_model(&models::U2NET, move |bytes| {
+            let result = models::download_model(model, move |bytes| {
                 progress.store(bytes, Ordering::Relaxed);
             });
             if let Err(error) = result
@@ -1498,8 +1861,9 @@ impl Editor {
             finished.store(true, Ordering::SeqCst);
         });
         self.download = Some(DownloadState {
+            model,
             received,
-            total: models::U2NET.size,
+            total: model.size,
             done,
             error,
         });
@@ -1543,25 +1907,34 @@ impl Editor {
         } else {
             NoticeTone::Success
         };
-        self.set_notice(
-            error.unwrap_or_else(|| "U2-Net instalado".to_string()),
-            tone,
-        );
+        let message = error.unwrap_or_else(|| format!("{} instalado", download.model.name));
+        self.set_notice(message, tone);
         self.download = None;
         true
     }
 
     fn delete_background_model(&mut self, cx: &mut Context<Self>) {
+        self.delete_model(&models::U2NET, cx);
+    }
+
+    fn delete_upscaler_model(&mut self, cx: &mut Context<Self>) {
+        self.delete_model(&models::REALESRGAN, cx);
+    }
+
+    fn delete_model(&mut self, model: &'static models::ModelInfo, cx: &mut Context<Self>) {
         if self.download.is_some() {
             self.set_notice("Espera a que termine la descarga.", NoticeTone::Error);
             cx.notify();
             return;
         }
-        let Some(path) = models::model_path(&models::U2NET) else {
+        let Some(path) = models::model_path(model) else {
             return;
         };
         match std::fs::remove_file(&path) {
-            Ok(()) => self.set_notice("Modelo U2-Net eliminado", NoticeTone::Success),
+            Ok(()) => self.set_notice(
+                format!("Modelo {} eliminado", model.name),
+                NoticeTone::Success,
+            ),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 self.set_notice("El modelo ya no estaba instalado", NoticeTone::Info);
             }
@@ -1575,11 +1948,32 @@ impl Editor {
         cx.notify();
     }
 
-    fn settings_view(&self, cx: &mut Context<Self>) -> Stateful<Div> {
-        let installed = models::is_installed(&models::U2NET);
-        let download = self.download.as_ref();
+    #[allow(clippy::too_many_arguments)]
+    fn model_card_view(
+        &self,
+        model: &'static models::ModelInfo,
+        description: &'static str,
+        download_label: &'static str,
+        download_id: &'static str,
+        download_action: fn(&mut Self, &mut Context<Self>),
+        delete_id: &'static str,
+        delete_action: fn(&mut Self, &mut Context<Self>),
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let installed = models::is_installed(model);
+        let download = self
+            .download
+            .as_ref()
+            .filter(|download| download.model.file_name == model.file_name);
+        let (status, color) = if installed {
+            ("Instalado", theme::OK)
+        } else if download.is_some() {
+            ("Descargando", theme::ACCENT)
+        } else {
+            ("No instalado", theme::DIM)
+        };
 
-        let mut model_card = div()
+        let mut card = div()
             .p_4()
             .rounded_lg()
             .bg(rgb(theme::PANEL_ALT))
@@ -1601,44 +1995,28 @@ impl Editor {
                                 div()
                                     .text_sm()
                                     .font_weight(FontWeight::SEMIBOLD)
-                                    .child(models::U2NET.name),
+                                    .child(model.name),
                             )
                             .child(div().text_xs().text_color(rgb(theme::MUTED)).child(format!(
                                 "{} · {} · {}",
-                                models::U2NET.task,
-                                format_size(models::U2NET.size),
-                                models::U2NET.license
+                                model.task,
+                                format_size(model.size),
+                                model.license
                             ))),
                     )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(if installed {
-                                rgb(theme::OK)
-                            } else if download.is_some() {
-                                rgb(theme::ACCENT)
-                            } else {
-                                rgb(theme::DIM)
-                            })
-                            .child(if installed {
-                                "Instalado"
-                            } else if download.is_some() {
-                                "Descargando"
-                            } else {
-                                "No instalado"
-                            }),
-                    ),
+                    .child(div().text_xs().text_color(rgb(color)).child(status)),
             )
             .child(
-                div().text_xs().text_color(rgb(theme::MUTED)).child(
-                    "Segmentación local de un solo objeto. El recorte conserva transparencia.",
-                ),
+                div()
+                    .text_xs()
+                    .text_color(rgb(theme::MUTED))
+                    .child(description),
             );
 
         if let Some(download) = download {
             let received = download.received.load(Ordering::Relaxed);
             let fraction = (received as f32 / download.total as f32).clamp(0.0, 1.0);
-            model_card = model_card
+            card = card
                 .child(div().text_xs().text_color(rgb(theme::MUTED)).child(format!(
                     "Descargando… {:.0} MB / {:.0} MB",
                     received as f64 / 1_048_576.0,
@@ -1659,87 +2037,91 @@ impl Editor {
                         ),
                 );
         } else if installed {
-            model_card = model_card.child(div().flex().gap_2().child(self.action_button(
-                "delete-model",
+            card = card.child(div().flex().gap_2().child(self.action_button(
+                delete_id,
                 "Eliminar modelo",
                 true,
                 cx,
-                Self::delete_background_model,
+                delete_action,
             )));
         } else {
-            model_card = model_card.child(div().flex().gap_2().child(self.action_button(
-                "download-model",
-                "Descargar U2-Net (176 MB)",
+            card = card.child(div().flex().gap_2().child(self.action_button(
+                download_id,
+                download_label,
                 false,
                 cx,
-                Self::start_model_download,
+                download_action,
             )));
         }
-        model_card = model_card.child(
+
+        card.child(
             div()
                 .text_xs()
                 .text_color(rgb(theme::DIM))
-                .child("SHA-256 verificado · Apache-2.0 · descarga opcional"),
+                .child("SHA-256 verificado · descarga opcional"),
+        )
+    }
+
+    fn settings_view(&self, cx: &mut Context<Self>) -> Stateful<Div> {
+        let u2net = self.model_card_view(
+            &models::U2NET,
+            "Segmentación local de un solo objeto. El recorte conserva transparencia.",
+            "Descargar U2-Net (176 MB)",
+            "download-u2net",
+            Self::download_u2net,
+            "delete-u2net",
+            Self::delete_background_model,
+            cx,
+        );
+        let upscaler = self.model_card_view(
+            &models::REALESRGAN,
+            "Superresolución 4× por mosaicos para fotos y arte raster. Usa DirectML con GPU y cae a CPU si hace falta.",
+            "Descargar Real-ESRGAN (34 MB)",
+            "download-realesrgan",
+            Self::download_realesrgan,
+            "delete-realesrgan",
+            Self::delete_upscaler_model,
+            cx,
         );
 
-        let mut panel =
-            div()
-                .w(px(720.0))
-                .max_w_full()
-                .flex()
-                .flex_col()
-                .gap_3()
-                .child(
-                    div()
-                        .text_lg()
-                        .font_weight(FontWeight::BOLD)
-                        .child("Modelos de IA"),
-                )
-                .child(div().text_xs().text_color(rgb(theme::MUTED)).child(
-                    "La inferencia es 100% local. La única conexión es la descarga del modelo; \
-                         después Danva funciona sin internet.",
-                ))
-                .child(model_card)
-                .child(
-                    div()
-                        .p_4()
-                        .rounded_lg()
-                        .bg(rgb(theme::PANEL_ALT))
-                        .border_1()
-                        .border_color(rgb(theme::BORDER))
-                        .flex()
-                        .flex_col()
-                        .gap_1()
-                        .child(
-                            div()
-                                .text_sm()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .child("Upscale · Real-ESRGAN"),
-                        )
-                        .child(div().text_xs().text_color(rgb(theme::MUTED)).child(
-                            "Próximamente: subir resolución por mosaicos y objetivo de DPI.",
-                        )),
-                )
-                .child(
-                    div()
-                        .p_4()
-                        .rounded_lg()
-                        .bg(rgb(theme::PANEL_ALT))
-                        .border_1()
-                        .border_color(rgb(theme::BORDER))
-                        .flex()
-                        .flex_col()
-                        .gap_1()
-                        .child(
-                            div()
-                                .text_sm()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .child("Vectorización · VTracer"),
-                        )
-                        .child(div().text_xs().text_color(rgb(theme::MUTED)).child(
-                            "Próximamente: convertir logos e ilustraciones a SVG editable.",
-                        )),
-                );
+        let mut panel = div()
+            .w(px(720.0))
+            .max_w_full()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(
+                div()
+                    .text_lg()
+                    .font_weight(FontWeight::BOLD)
+                    .child("Modelos de IA"),
+            )
+            .child(div().text_xs().text_color(rgb(theme::MUTED)).child(
+                "La inferencia es 100% local. La única conexión es la descarga del modelo; \
+                 después Danva funciona sin internet.",
+            ))
+            .child(u2net)
+            .child(upscaler)
+            .child(
+                div()
+                    .p_4()
+                    .rounded_lg()
+                    .bg(rgb(theme::PANEL_ALT))
+                    .border_1()
+                    .border_color(rgb(theme::BORDER))
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child("Vectorización · VTracer"),
+                    )
+                    .child(div().text_xs().text_color(rgb(theme::MUTED)).child(
+                        "Disponible sin modelo: convierte logos e ilustraciones planas en SVG.",
+                    )),
+            );
 
         if let Some(notice) = &self.notice {
             panel = panel.child(
